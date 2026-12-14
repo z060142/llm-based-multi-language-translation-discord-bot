@@ -6,7 +6,7 @@ import logging
 import asyncio
 import json
 import openai
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, AsyncAzureOpenAI
 import re
 from collections import defaultdict
 import aiosqlite
@@ -134,18 +134,39 @@ class TranslationBot(discord.Client):
         try:
             self.db = await aiosqlite.connect(DB_FILE)
             await self.db.execute("PRAGMA journal_mode=WAL;")
+            # Schema v2: one row per *target channel* (a language may have several channels),
+            # and the original channel is stored so replies / deletions can be resolved.
+            async with self.db.execute("PRAGMA user_version") as cur:
+                (user_version,) = await cur.fetchone()
+            async with self.db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='message_map'") as cur:
+                has_legacy_table = await cur.fetchone() is not None
+
+            if user_version < 2 and has_legacy_table:
+                logger.info("Migrating message_map table to schema v2...")
+                await self.db.execute("ALTER TABLE message_map RENAME TO message_map_v1")
+
             await self.db.execute("""
                 CREATE TABLE IF NOT EXISTS message_map (
                     original_message_id INTEGER NOT NULL,
+                    original_channel_id INTEGER,
                     target_language TEXT NOT NULL,
-                    translated_message_id INTEGER NOT NULL,
                     target_channel_id INTEGER NOT NULL,
-                    PRIMARY KEY (original_message_id, target_language)
+                    translated_message_id INTEGER NOT NULL,
+                    PRIMARY KEY (original_message_id, target_channel_id)
                 )
             """)
-            await self.db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_original_message_id ON message_map (original_message_id)
-            """)
+            if user_version < 2 and has_legacy_table:
+                await self.db.execute("""
+                    INSERT OR IGNORE INTO message_map
+                        (original_message_id, original_channel_id, target_language, target_channel_id, translated_message_id)
+                    SELECT original_message_id, NULL, target_language, target_channel_id, translated_message_id
+                    FROM message_map_v1
+                """)
+                await self.db.execute("DROP TABLE message_map_v1")
+                logger.info("Migration to schema v2 complete.")
+            await self.db.execute("CREATE INDEX IF NOT EXISTS idx_original_message_id ON message_map (original_message_id)")
+            await self.db.execute("CREATE INDEX IF NOT EXISTS idx_translated_message_id ON message_map (translated_message_id)")
+            await self.db.execute("PRAGMA user_version = 2")
             await self.db.commit()
             logger.info(f"Successfully connected to database '{DB_FILE}' and ensured table exists.")
         except Exception as e:
@@ -361,26 +382,24 @@ class TranslationBot(discord.Client):
             logger.warning(f"Internal error: Could not find language for channel ID {source_channel_id}.")
             return
 
-        # Determine writable target channels
+        # Determine writable target channels (every writable channel except the source itself).
+        # Channels sharing the source language receive the original text untranslated.
         writable_target_channels = defaultdict(list)
-        target_language_codes = []
         for lang_code, channel_ids in self.language_channel_map.items():
-            if lang_code == source_language: continue
-            has_writable_channel_for_lang = False
             for channel_id in channel_ids:
-                channel_type = self.channel_type_map.get(channel_id)
-                if channel_type in ['standard', 'write_only']:
+                if channel_id == source_channel_id:
+                    continue
+                if self.channel_type_map.get(channel_id) in ['standard', 'write_only']:
                     writable_target_channels[lang_code].append(channel_id)
-                    has_writable_channel_for_lang = True
-            if has_writable_channel_for_lang: target_language_codes.append(lang_code)
+        target_language_codes = [lang for lang in writable_target_channels if lang != source_language]
 
         if not writable_target_channels:
             logger.info(f"No writable target channels for message from {message.channel.name} ({source_language}).")
             return
 
         text_to_translate = message.content
-        if not text_to_translate and message.attachments:
-             logger.info(f"Message {message.id} contains only attachments. Syncing links.")
+        if not text_to_translate or not target_language_codes:
+             logger.info(f"Message {message.id} needs no translation (attachments only or same-language targets only). Syncing.")
              await self.distribute_translations(message, source_language, {}, writable_target_channels)
              return
 
@@ -465,29 +484,78 @@ class TranslationBot(discord.Client):
 
         logger.info(f"Detected edit via raw event in tracked message {payload.message_id} in channel {source_channel_id} ({source_language}).")
 
-        target_language_codes = [row[0] for row in tracked_translations]
-        if not target_language_codes: logger.warning(f"No target languages found in DB map for edited message {payload.message_id}."); return
+        # Languages that need re-translation (same-language mirrors just copy the new text)
+        target_language_codes = sorted({row[0] for row in tracked_translations if row[0] != source_language})
 
-        log_content = new_content[:100] + ('...' if len(new_content) > 100 else '')
         logger.info(f"Re-translating edited content to languages: {target_language_codes}")
 
-        # --- Perform Re-translation using Fallback System ---
-        new_translations = await self.translate_with_fallback(
-            text=new_content,
-            source_lang=source_language,
-            target_langs=target_language_codes
-        )
-
-        if new_translations is None:
-            logger.error(f"Failed to re-translate content for edited message {payload.message_id} after trying all fallbacks.")
-            # Optionally notify? Probably not for edits to avoid noise.
-            return # Stop if re-translation failed
-
-        logger.info(f"Successfully received updated translation results (potentially via fallback) for edited message {payload.message_id}.")
+        new_translations = {}
+        if target_language_codes and new_content:
+            # --- Perform Re-translation using Fallback System ---
+            new_translations = await self.translate_with_fallback(
+                text=new_content,
+                source_lang=source_language,
+                target_langs=target_language_codes
+            )
+            if new_translations is None:
+                logger.error(f"Failed to re-translate content for edited message {payload.message_id} after trying all fallbacks.")
+                return # Stop if re-translation failed
+            logger.info(f"Successfully received updated translation results (potentially via fallback) for edited message {payload.message_id}.")
+        new_translations = dict(new_translations)
+        new_translations[source_language] = new_content
 
         # Update the messages using the fetched tracking info
         await self.update_translated_messages(payload.message_id, new_translations, tracked_translations)
 
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        """When an original message is deleted, delete all of its translated copies."""
+        if payload.channel_id not in self.channel_language_map:
+            return
+        await self.delete_translated_messages([payload.message_id])
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        """Bulk deletes (e.g. moderation purges) also remove translated copies."""
+        if payload.channel_id not in self.channel_language_map:
+            return
+        await self.delete_translated_messages(list(payload.message_ids))
+
+    async def delete_translated_messages(self, original_message_ids: list[int]):
+        """Delete translated copies of the given original messages and forget their mappings."""
+        if not self.db or not original_message_ids:
+            return
+        placeholders = ",".join("?" for _ in original_message_ids)
+        try:
+            async with self.db.execute(
+                f"SELECT original_message_id, translated_message_id, target_channel_id FROM message_map WHERE original_message_id IN ({placeholders})",
+                original_message_ids) as cur:
+                rows = await cur.fetchall()
+        except Exception as e:
+            logger.error(f"Failed to query message map for deleted messages: {e}", exc_info=True)
+            return
+        if not rows:
+            return
+
+        async def _delete(translated_message_id: int, target_channel_id: int):
+            channel = self.get_channel(target_channel_id)
+            if not channel:
+                return
+            try:
+                await channel.get_partial_message(translated_message_id).delete()
+                logger.info(f"Deleted translated message {translated_message_id} in channel {target_channel_id}.")
+            except discord.NotFound:
+                pass  # Already gone
+            except discord.Forbidden:
+                logger.error(f"Permission denied deleting message {translated_message_id} in channel {target_channel_id}.")
+            except discord.HTTPException as e:
+                logger.error(f"HTTP error deleting message {translated_message_id}: {e}")
+
+        await asyncio.gather(*(_delete(row[1], row[2]) for row in rows))
+        try:
+            await self.db.execute(f"DELETE FROM message_map WHERE original_message_id IN ({placeholders})", original_message_ids)
+            await self.db.commit()
+        except Exception as e:
+            logger.error(f"Failed to remove mappings for deleted messages: {e}", exc_info=True)
 
     # Note: translate_text_with_openai is kept as it was used internally by the old on_message/on_edit logic.
     # The new logic uses _translate_with_service internally. We can potentially remove translate_text_with_openai
@@ -550,16 +618,76 @@ class TranslationBot(discord.Client):
 #             return None
 
 
+    async def _resolve_reply_context(self, original_message: discord.Message) -> dict | None:
+        """
+        If the original message is a reply, work out what it replies to so that each
+        translated copy can reply to the *matching* message in its own channel.
+        Returns {'message_id', 'channel_id', 'origin_id', 'origin_channel_id', 'author', 'jump_url'} or None.
+        """
+        ref = original_message.reference
+        if not ref or not ref.message_id:
+            return None
+        replied_id = ref.message_id
+        replied_channel_id = ref.channel_id or original_message.channel.id
+        author_name = None
+        resolved = ref.resolved if isinstance(ref.resolved, discord.Message) else None
+        if resolved:
+            if resolved.author.bot and resolved.embeds and resolved.embeds[0].author and resolved.embeds[0].author.name:
+                author_name = resolved.embeds[0].author.name.split(' (from #')[0]
+            else:
+                author_name = resolved.author.display_name
+
+        # Default: the replied-to message is itself an original message.
+        origin_id, origin_channel_id = replied_id, replied_channel_id
+        if self.db:
+            try:
+                # Was the replied-to message one of our translated copies? Then use its original.
+                async with self.db.execute(
+                    "SELECT original_message_id, original_channel_id FROM message_map WHERE translated_message_id = ? LIMIT 1",
+                    (replied_id,)) as cur:
+                    row = await cur.fetchone()
+                if row:
+                    origin_id, origin_channel_id = row[0], row[1]
+            except Exception as e:
+                logger.error(f"Failed to resolve reply context for message {original_message.id}: {e}")
+        guild_id = original_message.guild.id if original_message.guild else '@me'
+        return {
+            'origin_id': origin_id,
+            'origin_channel_id': origin_channel_id,
+            'author': author_name,
+            'jump_url': f"https://discord.com/channels/{guild_id}/{replied_channel_id}/{replied_id}",
+        }
+
+    async def _find_counterpart(self, reply_ctx: dict, target_channel_id: int) -> int | None:
+        """Find the message in target_channel_id that corresponds to the replied-to message."""
+        if not reply_ctx:
+            return None
+        if reply_ctx['origin_channel_id'] == target_channel_id:
+            return reply_ctx['origin_id']
+        if not self.db:
+            return None
+        try:
+            async with self.db.execute(
+                "SELECT translated_message_id FROM message_map WHERE original_message_id = ? AND target_channel_id = ?",
+                (reply_ctx['origin_id'], target_channel_id)) as cur:
+                row = await cur.fetchone()
+            return row[0] if row else None
+        except Exception as e:
+            logger.error(f"Failed to look up reply counterpart: {e}")
+            return None
+
     async def distribute_translations(self, original_message: discord.Message, source_language: str, translations: dict, writable_target_map: dict):
         """
-        Distribute translations and store mappings in the database using the new format.
+        Send the translated (or mirrored) copy of a message to every writable target channel
+        and store the mapping in the database.
+        - Channels whose language differs from the source receive the translation.
+        - Channels sharing the source language receive the original text.
+        - Attachment-only messages are mirrored to all target channels.
         """
         original_author = original_message.author
         original_channel = original_message.channel
-        distribution_tasks = []
-        lang_codes_in_order = list(translations.keys()) if translations else list(writable_target_map.keys())
+        reply_ctx = await self._resolve_reply_context(original_message)
 
-        # --- Modified: Inner function uses new format ---
         async def _send_translation(target_channel_id, lang_code, translated_text):
             sent_msg_id = None
             try:
@@ -576,12 +704,21 @@ class TranslationBot(discord.Client):
                         name=f"{original_author.display_name} (from #{original_channel.name})",
                         icon_url=original_author.display_avatar.url if original_author.display_avatar else None
                     )
-                    # Add single compact hyperlink with source language
-                    embed_to_send.add_field(
-                        name="", # Keep name empty for cleaner look
-                        value=f"[Original Message ({source_language.upper()})]({original_message.jump_url})",
-                        inline=False
-                    )
+
+                    # Reply handling: reply natively to the matching message in this channel if we know it,
+                    # otherwise add a link to the replied-to message.
+                    reference = None
+                    link_lines = []
+                    if reply_ctx:
+                        counterpart_id = await self._find_counterpart(reply_ctx, target_channel_id)
+                        if counterpart_id:
+                            reference = discord.MessageReference(
+                                message_id=counterpart_id, channel_id=target_channel_id, fail_if_not_exists=False)
+                        else:
+                            who = reply_ctx['author'] or 'a message'
+                            link_lines.append(f"↪ [Replying to {who}]({reply_ctx['jump_url']})")
+                    link_lines.append(f"[Original Message ({source_language.upper()})]({original_message.jump_url})")
+                    embed_to_send.add_field(name="", value="\n".join(link_lines), inline=False)
 
                     # Handle image attachment directly in embed if present
                     if original_message.attachments:
@@ -600,9 +737,13 @@ class TranslationBot(discord.Client):
                                 value=f"[+{att_count-1} more attachment{'s' if att_count > 2 else ''}]({original_message.jump_url})",
                                 inline=False
                             )
-                    # --- End Format Changes ---
 
-                    sent_msg = await target_channel.send(embed=embed_to_send)
+                    sent_msg = await target_channel.send(
+                        embed=embed_to_send,
+                        reference=reference,
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
                     sent_msg_id = sent_msg.id
                     logger.info(f"Sent translation ({lang_code}) to {channel_type} channel '{target_channel.name}' ({target_channel_id}) - Msg ID: {sent_msg_id}")
                 elif not target_channel or not isinstance(target_channel, discord.TextChannel): logger.warning(f"Could not find target channel ID {target_channel_id}.")
@@ -610,50 +751,47 @@ class TranslationBot(discord.Client):
             except discord.errors.Forbidden: logger.error(f"Permission denied: Cannot send message to channel ID {target_channel_id}.")
             except discord.errors.HTTPException as e: logger.error(f"HTTP error sending message to channel ID {target_channel_id} (Status: {e.status}): {e.text}")
             except Exception as e: logger.error(f"Unexpected error distributing translation to channel ID {target_channel_id}: {e}", exc_info=True)
-            return {'msg_id': sent_msg_id, 'channel_id': target_channel_id} if sent_msg_id else None
-        # --- End Modified Inner Function ---
+            return (lang_code, target_channel_id, sent_msg_id) if sent_msg_id else None
 
-        # Create send tasks (logic unchanged)
-        if translations:
-            for lang_code, translated_text in translations.items():
-                if lang_code in writable_target_map:
-                    target_channel_id = writable_target_map[lang_code][0]
-                    distribution_tasks.append(_send_translation(target_channel_id, lang_code, translated_text))
-        elif not translations and original_message.attachments:
-             logger.info(f"Syncing attachment links only to all writable target channels...")
-             for lang_code, target_channel_ids in writable_target_map.items():
-                 target_channel_id = target_channel_ids[0]
-                 distribution_tasks.append(_send_translation(target_channel_id, lang_code, ""))
-        else: logger.warning("No translation results and no attachments to distribute.")
+        # Build one send task per target channel.
+        distribution_tasks = []
+        for lang_code, target_channel_ids in writable_target_map.items():
+            if lang_code == source_language:
+                text_for_lang = original_message.content          # same language: mirror original
+            elif lang_code in translations:
+                text_for_lang = translations[lang_code]
+            elif original_message.attachments:
+                text_for_lang = ""                                # attachments only
+            else:
+                continue
+            for target_channel_id in target_channel_ids:
+                distribution_tasks.append(_send_translation(target_channel_id, lang_code, text_for_lang))
 
-        # Run tasks and collect results
-        if distribution_tasks:
-            results = await asyncio.gather(*distribution_tasks)
-            # Store mapping in Database (logic unchanged)
-            if not self.db: logger.error("Database not available, cannot store message map."); return
+        if not distribution_tasks:
+            logger.warning("No translation results and no attachments to distribute.")
+            return
 
-            insert_data_list = []
-            for i, result_detail in enumerate(results):
-                if result_detail and result_detail.get('msg_id'):
-                    lang_code = lang_codes_in_order[i]
-                    translated_msg_id = result_detail['msg_id']
-                    target_channel_id = result_detail['channel_id']
-                    insert_data_list.append((original_message.id, lang_code, translated_msg_id, target_channel_id))
+        results = await asyncio.gather(*distribution_tasks)
+        if not self.db: logger.error("Database not available, cannot store message map."); return
 
-            if insert_data_list:
-                try:
-                    await self.db.executemany(
-                        "INSERT OR REPLACE INTO message_map (original_message_id, target_language, translated_message_id, target_channel_id) VALUES (?, ?, ?, ?)",
-                        insert_data_list
-                    )
-                    await self.db.commit()
-                    logger.info(f"Successfully stored/updated {len(insert_data_list)} mappings in database for original message {original_message.id}.")
-                except Exception as e:
-                    logger.error(f"Failed to store message mappings in database for original message {original_message.id}: {e}", exc_info=True)
-                    try: await self.db.rollback()
-                    except Exception as e_roll: logger.error(f"Database rollback failed: {e_roll}")
+        insert_data_list = [
+            (original_message.id, original_channel.id, lang_code, channel_id, msg_id)
+            for (lang_code, channel_id, msg_id) in filter(None, results)
+        ]
+        if insert_data_list:
+            try:
+                await self.db.executemany(
+                    "INSERT OR REPLACE INTO message_map (original_message_id, original_channel_id, target_language, target_channel_id, translated_message_id) VALUES (?, ?, ?, ?, ?)",
+                    insert_data_list
+                )
+                await self.db.commit()
+                logger.info(f"Successfully stored/updated {len(insert_data_list)} mappings in database for original message {original_message.id}.")
+            except Exception as e:
+                logger.error(f"Failed to store message mappings in database for original message {original_message.id}: {e}", exc_info=True)
+                try: await self.db.rollback()
+                except Exception as e_roll: logger.error(f"Database rollback failed: {e_roll}")
 
-            logger.info(f"Finished distributing messages for original message {original_message.id}.")
+        logger.info(f"Finished distributing messages for original message {original_message.id}.")
 
     def calculate_effective_length(self, text: str) -> int:
         """
@@ -695,7 +833,7 @@ class TranslationBot(discord.Client):
                      logger.warning(f"Could not find target channel {target_channel_id} for message {translated_message_id} (lang {lang_code}). Removing entry from map.")
                      if self.db:
                          try:
-                             await self.db.execute("DELETE FROM message_map WHERE original_message_id = ? AND target_language = ?", (original_message_id, lang_code))
+                             await self.db.execute("DELETE FROM message_map WHERE original_message_id = ? AND target_channel_id = ?", (original_message_id, target_channel_id))
                              await self.db.commit()
                              logger.info(f"Removed missing channel entry from DB for original {original_message_id}, lang {lang_code}")
                          except Exception as e_del: logger.error(f"Failed to remove DB entry for missing channel: {e_del}")
@@ -720,7 +858,7 @@ class TranslationBot(discord.Client):
                 logger.warning(f"Translated message {translated_message_id} not found in channel {target_channel_id} (likely deleted). Removing from map.")
                 if self.db:
                     try:
-                        await self.db.execute("DELETE FROM message_map WHERE original_message_id = ? AND target_language = ?", (original_message_id, lang_code))
+                        await self.db.execute("DELETE FROM message_map WHERE original_message_id = ? AND target_channel_id = ?", (original_message_id, target_channel_id))
                         await self.db.commit()
                         logger.info(f"Removed deleted message entry from DB for original {original_message_id}, lang {lang_code}")
                     except Exception as e_del: logger.error(f"Failed to remove DB entry for deleted message: {e_del}")
@@ -767,20 +905,22 @@ class TranslationBot(discord.Client):
                 logger.error(f"Missing base_url or api_key for {provider} service ({service_id}). Cannot initialize.")
                 return False
 
-            # Handle Azure-specific parameters if needed (though AsyncOpenAI might handle them)
-            # api_version = config.get('api_version')
-            # deployment_name = config.get('deployment_name') # May need specific handling if AsyncOpenAI doesn't auto-detect
-
-            client = AsyncOpenAI(
-                base_url=base_url,
-                api_key=api_key,
-                # Potentially add http_client or other options if needed later
-            )
+            model = config.get('model')
+            if provider == 'azure':
+                # Azure OpenAI: base_url is the resource endpoint; the deployment name is used as the model.
+                client = AsyncAzureOpenAI(
+                    azure_endpoint=base_url,
+                    api_key=api_key,
+                    api_version=config.get('api_version') or '2024-10-21',
+                )
+                model = config.get('deployment_name') or model
+            else:
+                client = AsyncOpenAI(base_url=base_url, api_key=api_key)
 
             self.translation_clients[service_id] = {
                 'client': client,
                 'provider': provider,
-                'model': config.get('model'),
+                'model': model,
                 'config': config # Store original config for reference
             }
 
@@ -930,7 +1070,20 @@ class TranslationBot(discord.Client):
         return None # Indicate total failure
 
     async def _translate_with_service(self, service_id: str, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
-        """Uses a specific initialized OpenAI-compatible service for translation."""
+        """Calls one service, retrying up to settings.max_retries times with settings.retry_delay seconds between attempts."""
+        max_retries = max(0, int(self.settings.get('max_retries', 0)))
+        retry_delay = max(0, float(self.settings.get('retry_delay', 0)))
+        for attempt in range(max_retries + 1):
+            result = await self._translate_once(service_id, text, source_lang, target_langs)
+            if result is not None:
+                return result
+            if attempt < max_retries:
+                logger.info(f"Service '{service_id}' attempt {attempt + 1}/{max_retries + 1} failed. Retrying in {retry_delay}s...")
+                await asyncio.sleep(retry_delay)
+        return None
+
+    async def _translate_once(self, service_id: str, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
+        """Uses a specific initialized OpenAI-compatible service for translation (single attempt)."""
         if service_id not in self.translation_clients:
             logger.error(f"Translation service '{service_id}' not initialized or found.")
             return None

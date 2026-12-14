@@ -18,6 +18,10 @@ A Discord bot that automatically translates messages between different language 
   - Automatic language separation for long texts
   - Markdown-preserved translations
 - **Message Editing Support**: Automatically updates translations when original messages are edited
+- **Message Deletion Sync**: Deleting an original message (including bulk deletes) removes all of its translated copies
+- **Reply Threading**: Replies are mirrored as native replies to the matching message in every channel
+- **Multiple Channels per Language**: Every channel configured for a language receives the message; channels sharing the source language receive the original text
+- **Retries**: `max_retries` / `retry_delay` are applied to each translation service before falling back
 - **Attachment Handling**: Displays inline images and attachment links
 - **Graphical User Interface**: Easy configuration through a visual interface
 - **Configuration Management**: YAML-based configuration with UI editor

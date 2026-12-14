@@ -31,11 +31,7 @@ pip install --upgrade pip
 
 # Install dependencies
 echo "Installing dependencies..."
-pip install "discord.py>=2.3.2"
-pip install "openai>=1.40.3"
-pip install "pyyaml>=6.0.1"
-pip install "aiosqlite>=0.19.0"
-pip install "aiohttp>=3.9.5"
+pip install -r requirements.txt
 
 # Create start scripts
 echo "Creating start scripts..."

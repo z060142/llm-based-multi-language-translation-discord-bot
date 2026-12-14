@@ -300,6 +300,14 @@ class TranslationBotUI:
         self.threshold_var = tk.StringVar(value="1200")
         threshold_entry = ttk.Entry(translation_frame, textvariable=self.threshold_var, width=10)
         threshold_entry.grid(row=2, column=1, padx=5, pady=5, sticky="w")
+
+        ttk.Label(translation_frame, text="Max Retries per Service:").grid(row=3, column=0, padx=5, pady=5, sticky="e")
+        self.max_retries_var = tk.StringVar(value="2")
+        ttk.Entry(translation_frame, textvariable=self.max_retries_var, width=10).grid(row=3, column=1, padx=5, pady=5, sticky="w")
+
+        ttk.Label(translation_frame, text="Retry Delay (seconds):").grid(row=4, column=0, padx=5, pady=5, sticky="e")
+        self.retry_delay_var = tk.StringVar(value="3")
+        ttk.Entry(translation_frame, textvariable=self.retry_delay_var, width=10).grid(row=4, column=1, padx=5, pady=5, sticky="w")
         
         # === Channel Configuration Tab ===
         channels_frame = ttk.Frame(notebook)
@@ -457,6 +465,8 @@ class TranslationBotUI:
             self.tone_var.set(settings.get('translation_tone', ''))
             self.special_var.set(settings.get('special_instructions', ''))
             self.threshold_var.set(str(settings.get('language_separation_threshold', 1200)))
+            self.max_retries_var.set(str(settings.get('max_retries', 2)))
+            self.retry_delay_var.set(str(settings.get('retry_delay', 3)))
             
             # Load channel configuration
             self.refresh_channel_display()
@@ -526,6 +536,11 @@ class TranslationBotUI:
                 self.config_data['settings']['language_separation_threshold'] = int(self.threshold_var.get())
             except ValueError:
                 self.config_data['settings']['language_separation_threshold'] = 1200
+            for key, var, default in (('max_retries', self.max_retries_var, 2), ('retry_delay', self.retry_delay_var, 3)):
+                try:
+                    self.config_data['settings'][key] = max(0, int(var.get()))
+                except ValueError:
+                    self.config_data['settings'][key] = default
             
             # Update fallback settings
             if 'translation_services' not in self.config_data:
