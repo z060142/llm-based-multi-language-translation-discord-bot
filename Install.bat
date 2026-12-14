@@ -10,7 +10,7 @@ REM Check if Python is installed
 python --version >nul 2>&1
 if errorlevel 1 (
     echo Error: Python is not installed or not in PATH.
-    echo Please install Python 3.8 or higher from https://www.python.org/downloads/
+    echo Please install Python 3.10 or higher from https://www.python.org/downloads/
     echo Make sure to check "Add Python to PATH" during installation.
     pause
     exit /b 1
@@ -38,11 +38,7 @@ python -m pip install --upgrade pip
 REM Install dependencies
 echo.
 echo Installing dependencies...
-pip install "discord.py>=2.3.2"
-pip install "openai>=1.40.3"
-pip install "pyyaml>=6.0.1"
-pip install "aiosqlite>=0.19.0"
-pip install "aiohttp>=3.9.5"
+pip install -r requirements.txt
 
 REM Create start scripts
 echo.

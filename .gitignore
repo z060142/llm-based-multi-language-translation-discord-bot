@@ -12,3 +12,5 @@ start-bot.bat
 start-ui.bat
 start-bot.sh
 start-ui.sh
+__pycache__/
+.pytest_cache/
