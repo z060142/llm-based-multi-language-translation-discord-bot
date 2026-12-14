@@ -11,5 +11,6 @@ claudecode.md
 start-bot.bat
 start-ui.bat
 start-bot.sh
-start-ui.sh__pycache__/
+start-ui.sh
+__pycache__/
 .pytest_cache/
