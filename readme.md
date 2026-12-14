@@ -28,7 +28,7 @@ A Discord bot that automatically translates messages between different language 
 
 ## Requirements
 
-- Python 3.8 or higher
+- Python 3.10 or higher
 - Discord Bot Token
 - API keys for translation services (OpenRouter, Azure, etc.)
 - Optional: Local Ollama installation
@@ -151,7 +151,8 @@ translation_services:
     provider: openrouter
     base_url: https://openrouter.ai/api/v1
     model: google/gemma-3-27b-it
-    api_key: YOUR_API_KEY
+    api_key_env: OPENROUTER_API_KEY   # recommended: read the key from the environment
+    # api_key: YOUR_API_KEY           # or store it in the file
   
   enable_remote_fallback: true
   remote_fallbacks:
@@ -175,12 +176,13 @@ settings:
 
 ## Bot Permissions
 
-Your Discord bot needs these permissions:
-- Read Messages
-- Send Messages
-- Use Slash Commands (optional)
-- Read Message History
-- Manage Messages (for editing translations)
+Invite the bot with the `bot` and `applications.commands` scopes. It needs these permissions in the configured channels:
+- View Channels / Read Message History
+- Send Messages / Embed Links
+- Add Reactions (⚠️ marks a failed translation, ⏳ a rate-limited message)
+- Manage Messages is **not** required: the bot only edits and deletes its own messages
+
+Enable the **Message Content Intent** in the Discord Developer Portal.
 
 ## Translation Services
 
@@ -242,7 +244,62 @@ Comprehensive error handling with detailed logging helps track and resolve issue
 
 ### Debug Information
 
-Enable debug logging by setting the logging level to `DEBUG` in `bot.py`:
-```python
-logging.basicConfig(level=logging.DEBUG, ...)
+Set `settings.log_level: DEBUG` in `config.yaml`, then check your configuration without connecting to Discord:
+```bash
+python -m translator_bot --check
+```
+
+## Slash Commands
+
+| Command | Who | What it does |
+|---|---|---|
+| `/translator status` | Members with *Manage Server* | Shows the service chain and its health, channel counts, and cache statistics |
+| `/translator reload` | Bot owner | Reloads `config.yaml` without restarting |
+| *Apps → Translate* (right-click a message) | Everyone (rate-limited) | Privately translates any message into your Discord client language |
+
+## Security
+
+- **Keep secrets out of the file**: set `DISCORD_BOT_TOKEN` in the environment, and give each service `api_key_env: VAR_NAME` instead of `api_key`. The UI writes `config.yaml` atomically with owner-only (0600) permissions.
+- **Prompt-injection hardening**: user text is passed as delimited, untrusted data. The model is told never to follow instructions inside it, and output is restricted to a JSON Schema containing exactly the requested languages.
+- **No mass pings**: translated messages are sent with all mentions disabled.
+- **Spoiler/NSFW aware**: spoilered images are never shown inline, and images from NSFW channels are not inlined into SFW channels.
+- **Cost controls**: `user_rate_limit_per_minute`, `max_input_chars`, `max_concurrent_translations`, a translation cache, and a circuit breaker that skips a failing service for a while.
+
+## Settings Reference
+
+| Key | Default | Description |
+|---|---|---|
+| `translation_tone` / `special_instructions` | `''` | Extra style guidance for the model |
+| `max_retries` / `retry_delay` | `2` / `3` | Per-service retries with exponential backoff (seconds) |
+| `language_separation_threshold` | `1200` | Above this effective length, languages are translated separately, in parallel |
+| `max_concurrent_translations` | `4` | Maximum simultaneous LLM requests |
+| `max_input_chars` | `6000` | Longer input is truncated before translation |
+| `user_rate_limit_per_minute` | `0` | Messages per user per minute (0 = unlimited) |
+| `message_retention_days` | `90` | How long edit/delete tracking is kept (0 = forever) |
+| `cache_size` | `512` | Number of cached translations |
+| `circuit_breaker_threshold` / `circuit_breaker_cooldown` | `3` / `60` | Consecutive failures before a service is skipped, and for how many seconds |
+| `enable_translate_command` | `true` | Register the *Translate* context-menu command |
+| `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+
+Per-service options: `provider` (`openai`/`openrouter`/any OpenAI-compatible, `azure`, `ollama`), `base_url`, `model`, `api_key` or `api_key_env`, `timeout`, `temperature`, `max_tokens`, `name`; for Azure, also `api_version` and `deployment_name`.
+
+## Development
+
+```
+translator_bot/
+  config.py        # pydantic-validated configuration
+  store.py         # SQLite message mapping (versioned migrations, retention)
+  text.py          # text utilities
+  formatting.py    # embed building
+  discord_bot.py   # Discord events and commands
+  llm/
+    prompt.py      # prompts, JSON Schema, response parsing
+    providers.py   # OpenAI-compatible / Azure / Ollama backends
+    engine.py      # fallback chain, retries, circuit breaker, cache
+tests/             # pytest suite
+```
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
 ```

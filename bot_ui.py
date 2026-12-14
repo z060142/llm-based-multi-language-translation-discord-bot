@@ -12,10 +12,14 @@ import queue
 from enum import Enum
 import re
 
+from pydantic import ValidationError
+
+from translator_bot.config import AppConfig, Settings, write_secure_yaml
+
 # All paths are resolved relative to this script, so the UI works no matter where it is launched from
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(SCRIPT_DIR, 'config.yaml')
-BOT_SCRIPT = os.path.join(SCRIPT_DIR, 'bot.py')
+DB_PATH = os.path.join(SCRIPT_DIR, 'translator_data.db')
 LOG_LEVEL_ERROR = re.compile(r':(ERROR|CRITICAL):')
 
 class BotStatus(Enum):
@@ -105,7 +109,7 @@ class ServiceDialog:
         self.result = None
         self.dialog = tk.Toplevel(parent)
         self.dialog.title(title)
-        self.dialog.geometry("500x500")
+        self.dialog.geometry("520x580")
         self.dialog.resizable(False, False)
         
         # Make dialog modal
@@ -116,7 +120,7 @@ class ServiceDialog:
         ttk.Label(self.dialog, text="Service Provider:").grid(row=0, column=0, padx=5, pady=5, sticky="e")
         self.provider_var = tk.StringVar(value=default_values.get('provider') if default_values else "openai")
         provider_combo = ttk.Combobox(self.dialog, textvariable=self.provider_var, 
-                                      values=["openai", "azure", "ollama"], 
+                                      values=["openai", "openrouter", "azure", "ollama"], 
                                       state="readonly")
         provider_combo.grid(row=0, column=1, padx=5, pady=5, sticky="w")
         
@@ -135,8 +139,18 @@ class ServiceDialog:
         # API Key
         ttk.Label(self.dialog, text="API Key:").grid(row=3, column=0, padx=5, pady=5, sticky="e")
         self.api_key_var = tk.StringVar(value=default_values.get('api_key') if default_values else "")
-        api_key_entry = ttk.Entry(self.dialog, textvariable=self.api_key_var, width=40)
-        api_key_entry.grid(row=3, column=1, padx=5, pady=5)
+        key_frame = ttk.Frame(self.dialog)
+        key_frame.grid(row=3, column=1, padx=5, pady=5, sticky="w")
+        self.api_key_entry = ttk.Entry(key_frame, textvariable=self.api_key_var, width=32, show="*")
+        self.api_key_entry.pack(side="left")
+        self.show_key_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(key_frame, text="Show", variable=self.show_key_var,
+                        command=lambda: self.api_key_entry.config(show="" if self.show_key_var.get() else "*")).pack(side="left", padx=4)
+
+        # API key from environment variable (keeps the secret out of config.yaml)
+        ttk.Label(self.dialog, text="API Key Env Var:").grid(row=7, column=0, padx=5, pady=5, sticky="e")
+        self.api_key_env_var = tk.StringVar(value=(default_values.get('api_key_env') or '') if default_values else "")
+        ttk.Entry(self.dialog, textvariable=self.api_key_env_var, width=40).grid(row=7, column=1, padx=5, pady=5)
         
         # Azure specific fields
         self.azure_frame = ttk.LabelFrame(self.dialog, text="Azure-specific Options", padding="5")
@@ -165,7 +179,7 @@ class ServiceDialog:
         
         # Buttons
         btn_frame = ttk.Frame(self.dialog)
-        btn_frame.grid(row=6, column=0, columnspan=2, pady=20)
+        btn_frame.grid(row=8, column=0, columnspan=2, pady=20)
         
         ok_btn = ttk.Button(btn_frame, text="OK", command=self.ok)
         ok_btn.pack(side="left", padx=5)
@@ -207,6 +221,7 @@ class ServiceDialog:
         base_url = self.base_url_var.get().strip()
         model = self.model_var.get().strip()
         api_key = self.api_key_var.get().strip()
+        api_key_env = self.api_key_env_var.get().strip()
         
         if not provider or not base_url or not model:
             messagebox.showerror("Error", "Please fill in all required fields!")
@@ -219,10 +234,13 @@ class ServiceDialog:
         }
         
         if provider != "ollama":
-            if not api_key:
-                messagebox.showerror("Error", f"{provider} requires an API Key!")
-                return
-            result['api_key'] = api_key
+            if not api_key and not api_key_env:
+                if not messagebox.askyesno("No API Key", f"No API key or environment variable is set for {provider}.\n"
+                                           "This only works for local servers that need no key. Continue?"):
+                    return
+            result['api_key'] = api_key or None
+            if api_key_env:
+                result['api_key_env'] = api_key_env
         else:
             result['api_key'] = None
         
@@ -314,6 +332,24 @@ class TranslationBotUI:
         ttk.Label(translation_frame, text="Retry Delay (seconds):").grid(row=4, column=0, padx=5, pady=5, sticky="e")
         self.retry_delay_var = tk.StringVar(value="3")
         ttk.Entry(translation_frame, textvariable=self.retry_delay_var, width=10).grid(row=4, column=1, padx=5, pady=5, sticky="w")
+
+        # Advanced settings (added in 2.0)
+        advanced_frame = ttk.LabelFrame(basic_frame, text="Advanced", padding="5")
+        advanced_frame.pack(fill="x", padx=5, pady=5)
+        self.advanced_vars = {}
+        defaults = Settings()
+        for row, (key, label) in enumerate((
+            ('max_concurrent_translations', "Max Concurrent LLM Requests:"),
+            ('user_rate_limit_per_minute', "Per-user Messages/Minute (0 = unlimited):"),
+            ('message_retention_days', "Keep Edit/Delete Tracking (days, 0 = forever):"),
+        )):
+            ttk.Label(advanced_frame, text=label).grid(row=row, column=0, padx=5, pady=5, sticky="e")
+            var = tk.StringVar(value=str(getattr(defaults, key)))
+            ttk.Entry(advanced_frame, textvariable=var, width=10).grid(row=row, column=1, padx=5, pady=5, sticky="w")
+            self.advanced_vars[key] = var
+        self.translate_command_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(advanced_frame, text="Enable 'Translate' right-click command",
+                        variable=self.translate_command_var).grid(row=3, column=0, columnspan=2, padx=5, pady=5, sticky="w")
         
         # === Channel Configuration Tab ===
         channels_frame = ttk.Frame(notebook)
@@ -460,6 +496,10 @@ class TranslationBotUI:
             self.threshold_var.set(str(settings.get('language_separation_threshold', 1200)))
             self.max_retries_var.set(str(settings.get('max_retries', 2)))
             self.retry_delay_var.set(str(settings.get('retry_delay', 3)))
+            defaults = Settings()
+            for key, var in self.advanced_vars.items():
+                var.set(str(settings.get(key, getattr(defaults, key))))
+            self.translate_command_var.set(bool(settings.get('enable_translate_command', True)))
             
             # Load channel configuration
             self.refresh_channel_display()
@@ -498,7 +538,8 @@ class TranslationBotUI:
                     'provider': 'openai',
                     'base_url': 'https://openrouter.ai/api/v1',
                     'model': 'google/gemma-3-27b-it',
-                    'api_key': ''
+                    'api_key': '',
+                    'api_key_env': 'OPENROUTER_API_KEY'
                 },
                 'enable_remote_fallback': False,
                 'remote_fallbacks': [],
@@ -513,6 +554,21 @@ class TranslationBotUI:
             }
         }
     
+    def validate_config(self):
+        """Return a list of human-readable problems with the current configuration (empty if valid)."""
+        try:
+            config = AppConfig.model_validate(self.config_data)
+        except ValidationError as e:
+            return [f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()]
+        problems = []
+        if not config.discord_token():
+            problems.append("Discord token is not set (or set DISCORD_BOT_TOKEN).")
+        if not config.channel_map().language_of:
+            problems.append("No channels configured.")
+        if not config.translation_services.service_chain():
+            problems.append("No primary translation service configured.")
+        return problems
+
     def save_config(self, show_message=True):
         """Save configuration file. Returns True on success."""
         try:
@@ -529,7 +585,11 @@ class TranslationBotUI:
                 self.config_data['settings']['language_separation_threshold'] = int(self.threshold_var.get())
             except ValueError:
                 self.config_data['settings']['language_separation_threshold'] = 1200
-            for key, var, default in (('max_retries', self.max_retries_var, 2), ('retry_delay', self.retry_delay_var, 3)):
+            defaults = Settings()
+            int_fields = [('max_retries', self.max_retries_var, 2), ('retry_delay', self.retry_delay_var, 3)]
+            int_fields += [(key, var, getattr(defaults, key)) for key, var in self.advanced_vars.items()]
+            self.config_data['settings']['enable_translate_command'] = bool(self.translate_command_var.get())
+            for key, var, default in int_fields:
                 try:
                     self.config_data['settings'][key] = max(0, int(var.get()))
                 except ValueError:
@@ -545,8 +605,7 @@ class TranslationBotUI:
             config_path = CONFIG_PATH
             self.log_text.insert('end', f"Saving configuration to: {config_path}\n")
             
-            with open(config_path, 'w', encoding='utf-8') as f:
-                yaml.dump(self.config_data, f, allow_unicode=True, sort_keys=False)
+            write_secure_yaml(config_path, self.config_data)  # atomic, owner-only permissions
             
             self.log_text.insert('end', "Configuration saved successfully!\n")
             if show_message:
@@ -778,12 +837,16 @@ class TranslationBotUI:
         # Save configuration
         if not self.save_config(show_message=False):
             return
+        problems = self.validate_config()
+        if problems:
+            messagebox.showerror("Invalid configuration", "Please fix the following before starting:\n\n- " + "\n- ".join(problems))
+            return
         
         try:
             # Start subprocess with the same interpreter (venv) that runs the UI
             env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
             self.bot_process = subprocess.Popen(
-                [sys.executable, BOT_SCRIPT],
+                [sys.executable, '-m', 'translator_bot', '--config', CONFIG_PATH, '--db', DB_PATH],
                 cwd=SCRIPT_DIR,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,

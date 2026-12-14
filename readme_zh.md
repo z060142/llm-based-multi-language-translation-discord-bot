@@ -28,7 +28,7 @@
 
 ## 系統要求
 
-- Python 3.8或更高版本
+- Python 3.10或更高版本
 - Discord機器人令牌 (Bot Token)
 - 翻譯服務的API密鑰 (OpenRouter, Azure等)
 - 可選：本地Ollama安裝
@@ -149,12 +149,13 @@ settings:
 
 ## 機器人權限
 
-您的Discord機器人需要以下權限：
-- 讀取訊息
-- 發送訊息
-- 使用斜杠命令（可選）
-- 讀取訊息歷史
-- 管理訊息（用於編輯翻譯）
+邀請機器人時請勾選 `bot` 與 `applications.commands` 範圍，並在設定的頻道中授予：
+- 檢視頻道／讀取訊息歷史
+- 發送訊息／嵌入連結
+- 新增反應（⚠️ 表示翻譯失敗，⏳ 表示觸發速率限制）
+- **不需要**「管理訊息」權限：機器人只會編輯與刪除自己的訊息
+
+請在 Discord Developer Portal 啟用 **Message Content Intent**。
 
 ## 翻譯服務
 
@@ -216,7 +217,62 @@ settings:
 
 ### 調試信息
 
-通過在`bot.py`中將日誌級別設置為`DEBUG`來啟用調試日誌：
-```python
-logging.basicConfig(level=logging.DEBUG, ...)
+在 `config.yaml` 設定 `settings.log_level: DEBUG`。不連線 Discord、只檢查設定檔：
+```bash
+python -m translator_bot --check
+```
+
+## 斜線指令
+
+| 指令 | 使用者 | 功能 |
+|---|---|---|
+| `/translator status` | 具「管理伺服器」權限者 | 顯示翻譯服務鏈與健康狀態、頻道數量、快取統計 |
+| `/translator reload` | 機器人擁有者 | 不重啟即重新載入 `config.yaml` |
+| *應用程式 → Translate*（對訊息按右鍵） | 所有人（受速率限制） | 私下將任何訊息翻譯成你的 Discord 介面語言 |
+
+## 安全性
+
+- **金鑰不寫入檔案**：以環境變數 `DISCORD_BOT_TOKEN` 提供 Token，各服務可用 `api_key_env: 變數名稱` 取代 `api_key`。UI 以原子寫入並設為僅擁有者可讀（0600）。
+- **提示詞注入防護**：使用者文字以分隔標記包裹並視為不可信資料，模型被要求絕不執行其中的指令；輸出以 JSON Schema 限定為所請求的語言。
+- **不會大量提及**：翻譯訊息停用所有 @提及。
+- **尊重暴雷與 NSFW**：暴雷圖片不會直接顯示，NSFW 頻道的圖片不會內嵌到一般頻道。
+- **成本控制**：`user_rate_limit_per_minute`、`max_input_chars`、`max_concurrent_translations`、翻譯快取，以及在服務連續失敗時暫時跳過它的斷路器。
+
+## 設定參考
+
+| 鍵 | 預設值 | 說明 |
+|---|---|---|
+| `translation_tone` / `special_instructions` | `''` | 給模型的額外風格指示 |
+| `max_retries` / `retry_delay` | `2` / `3` | 每個服務的重試次數與指數退避延遲（秒） |
+| `language_separation_threshold` | `1200` | 有效長度超過此值時，各語言分開並平行翻譯 |
+| `max_concurrent_translations` | `4` | 同時進行的 LLM 請求上限 |
+| `max_input_chars` | `6000` | 超過的輸入會先截斷 |
+| `user_rate_limit_per_minute` | `0` | 每位使用者每分鐘訊息數（0 = 不限制） |
+| `message_retention_days` | `90` | 編輯/刪除追蹤資料保留天數（0 = 永久） |
+| `cache_size` | `512` | 翻譯快取筆數 |
+| `circuit_breaker_threshold` / `circuit_breaker_cooldown` | `3` / `60` | 連續失敗幾次後暫停該服務、暫停幾秒 |
+| `enable_translate_command` | `true` | 是否註冊 *Translate* 右鍵選單指令 |
+| `log_level` | `INFO` | `DEBUG`、`INFO`、`WARNING`、`ERROR` |
+
+各服務可用選項：`provider`（`openai`/`openrouter`/任何 OpenAI 相容服務、`azure`、`ollama`）、`base_url`、`model`、`api_key` 或 `api_key_env`、`timeout`、`temperature`、`max_tokens`、`name`；Azure 另有 `api_version` 與 `deployment_name`。
+
+## 開發
+
+```
+translator_bot/
+  config.py        # 以 pydantic 驗證的設定
+  store.py         # SQLite 訊息對應（版本化遷移、資料保留）
+  text.py          # 文字工具
+  formatting.py    # 嵌入訊息組裝
+  discord_bot.py   # Discord 事件與指令
+  llm/
+    prompt.py      # 提示詞、JSON Schema、回應解析
+    providers.py   # OpenAI 相容 / Azure / Ollama 後端
+    engine.py      # 備援鏈、重試、斷路器、快取
+tests/             # pytest 測試
+```
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
 ```
