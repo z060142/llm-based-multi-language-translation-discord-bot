@@ -2,15 +2,21 @@
 # -*- coding: utf-8 -*-
 
 import tkinter as tk
-import os
-from tkinter import ttk, messagebox, simpledialog, scrolledtext
+from tkinter import ttk, messagebox, scrolledtext
 import yaml
 import os
+import sys
 import subprocess
 import threading
 import queue
 from enum import Enum
 import re
+
+# All paths are resolved relative to this script, so the UI works no matter where it is launched from
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(SCRIPT_DIR, 'config.yaml')
+BOT_SCRIPT = os.path.join(SCRIPT_DIR, 'bot.py')
+LOG_LEVEL_ERROR = re.compile(r':(ERROR|CRITICAL):')
 
 class BotStatus(Enum):
     STOPPED = "Stopped"
@@ -435,25 +441,12 @@ class TranslationBotUI:
     
     def load_config(self):
         """Load configuration file"""
-        config_path = os.path.abspath('config.yaml')
+        config_path = CONFIG_PATH
         self.log_text.insert('end', f"Looking for config file at: {config_path}\n")
-        self.log_text.insert('end', f"Current working directory: {os.getcwd()}\n")
-        
         try:
-            # Check if file exists
             if not os.path.exists(config_path):
-                self.log_text.insert('end', "File does not exist in current directory\n")
-                # Check if file exists in script directory
-                script_dir = os.path.dirname(os.path.abspath(__file__))
-                alternative_path = os.path.join(script_dir, 'config.yaml')
-                self.log_text.insert('end', f"Checking alternative path: {alternative_path}\n")
-                
-                if os.path.exists(alternative_path):
-                    config_path = alternative_path
-                    self.log_text.insert('end', "Found config file in script directory\n")
-                else:
-                    raise FileNotFoundError("Config file not found in both current and script directories")
-            
+                raise FileNotFoundError(config_path)
+
             with open(config_path, 'r', encoding='utf-8') as f:
                 self.config_data = yaml.safe_load(f) or {}
             
@@ -520,8 +513,8 @@ class TranslationBotUI:
             }
         }
     
-    def save_config(self):
-        """Save configuration file"""
+    def save_config(self, show_message=True):
+        """Save configuration file. Returns True on success."""
         try:
             # Update basic settings
             if 'api_keys' not in self.config_data:
@@ -549,18 +542,21 @@ class TranslationBotUI:
             self.config_data['translation_services']['enable_ollama_fallback'] = self.enable_ollama_var.get()
             
             # Write to file
-            config_path = os.path.abspath('config.yaml')
+            config_path = CONFIG_PATH
             self.log_text.insert('end', f"Saving configuration to: {config_path}\n")
             
             with open(config_path, 'w', encoding='utf-8') as f:
                 yaml.dump(self.config_data, f, allow_unicode=True, sort_keys=False)
             
             self.log_text.insert('end', "Configuration saved successfully!\n")
-            messagebox.showinfo("Success", "Configuration saved!")
+            if show_message:
+                messagebox.showinfo("Success", "Configuration saved!")
+            return True
             
         except Exception as e:
             self.log_text.insert('end', f"Error saving configuration: {e}\n")
             messagebox.showerror("Error", f"Failed to save configuration: {e}")
+            return False
     
     def refresh_channel_display(self):
         """Refresh channel display"""
@@ -586,6 +582,9 @@ class TranslationBotUI:
         
         if dialog.result:
             lang, channel_id, channel_type = dialog.result
+            if self.is_channel_configured(channel_id):
+                messagebox.showerror("Error", f"Channel {channel_id} is already configured!")
+                return
             
             # Ensure configuration structure exists
             if 'channels' not in self.config_data:
@@ -606,6 +605,15 @@ class TranslationBotUI:
             self.refresh_channel_display()
             self.log_text.insert('end', f"Added channel: {lang} - {channel_id} ({channel_type})\n")
     
+    def is_channel_configured(self, channel_id):
+        for langs in self.config_data.get('channels', {}).values():
+            if isinstance(langs, dict):
+                for ids in langs.values():
+                    ids = ids if isinstance(ids, list) else [ids]
+                    if any(str(i) == str(channel_id) for i in ids):
+                        return True
+        return False
+
     def edit_channel(self):
         """Edit channel"""
         selected = self.channel_tree.selection()
@@ -656,19 +664,18 @@ class TranslationBotUI:
         
         for item in selected:
             values = self.channel_tree.item(item)['values']
-            lang, channel_id, channel_type = values
+            lang, channel_id, channel_type = str(values[0]), values[1], str(values[2])
             
             # Remove from configuration
             if channel_type in self.config_data.get('channels', {}):
                 channels = self.config_data['channels'][channel_type]
                 if lang in channels:
                     if isinstance(channels[lang], list):
-                        if channel_id in channels[lang]:
-                            channels[lang].remove(channel_id)
-                            if not channels[lang]:
-                                del channels[lang]
+                        channels[lang] = [c for c in channels[lang] if str(c) != str(channel_id)]
+                        if not channels[lang]:
+                            del channels[lang]
                     else:
-                        if channels[lang] == channel_id:
+                        if str(channels[lang]) == str(channel_id):
                             del channels[lang]
         
         # Refresh display
@@ -769,16 +776,22 @@ class TranslationBotUI:
             return
         
         # Save configuration
-        self.save_config()
+        if not self.save_config(show_message=False):
+            return
         
         try:
-            # Start subprocess
+            # Start subprocess with the same interpreter (venv) that runs the UI
+            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
             self.bot_process = subprocess.Popen(
-                ['python', 'bot.py'],
+                [sys.executable, BOT_SCRIPT],
+                cwd=SCRIPT_DIR,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                bufsize=1
+                encoding='utf-8',
+                errors='replace',
+                bufsize=1,
+                env=env,
             )
             
             # Create thread to read output
@@ -826,14 +839,12 @@ class TranslationBotUI:
     
     def read_bot_output(self):
         """Read bot output"""
-        while self.bot_process and self.bot_process.poll() is None:
-            try:
-                line = self.bot_process.stdout.readline()
-                if line:
-                    self.log_queue.put(line.strip())
-            except Exception as e:
-                self.log_queue.put(f"Output reading error: {e}")
-                break
+        process = self.bot_process
+        try:
+            for line in process.stdout:
+                self.log_queue.put(line.rstrip())
+        except Exception as e:
+            self.log_queue.put(f"Output reading error: {e}")
     
     def check_log_queue(self):
         """Check log queue and update display"""
@@ -843,13 +854,25 @@ class TranslationBotUI:
                 self.log_text.insert('end', line + '\n')
                 self.log_text.see('end')
                 
-                # Check error status
-                if 'error' in line.lower() or 'critical' in line.lower():
+                # Check error status (only real ERROR/CRITICAL log records)
+                if LOG_LEVEL_ERROR.search(line) and self.bot_process is not None:
                     self.current_status = BotStatus.ERROR
                     self.update_status_indicator()
+                    self.status_label.config(text=BotStatus.ERROR.value)
                 
         except queue.Empty:
             pass
+
+        # Detect a bot process that exited on its own
+        if self.bot_process is not None and self.bot_process.poll() is not None:
+            code = self.bot_process.returncode
+            self.bot_process = None
+            self.current_status = BotStatus.STOPPED if code == 0 else BotStatus.ERROR
+            self.update_status_indicator()
+            self.status_label.config(text=f"Exited (code {code})")
+            self.start_btn.config(state="normal")
+            self.stop_btn.config(state="disabled")
+            self.log_text.insert('end', f"Bot process exited with code {code}.\n")
         
         # Check periodically
         self.root.after(100, self.check_log_queue)

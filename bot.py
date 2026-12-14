@@ -11,6 +11,9 @@ import re
 from collections import defaultdict
 import aiosqlite
 import aiohttp
+import hashlib
+import sys
+from contextlib import asynccontextmanager
 
 # --- Configuration ---
 CONFIG_FILE = 'config.yaml'
@@ -21,6 +24,23 @@ logger = logging.getLogger('TranslationBot')
 
 # OpenAI compatible base URL for OpenRouter
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Discord limit for an embed description
+EMBED_DESCRIPTION_LIMIT = 4096
+# Message types that carry user-authored content (skip pins, joins, thread-created notices, ...)
+TRANSLATABLE_MESSAGE_TYPES = (discord.MessageType.default, discord.MessageType.reply)
+
+
+def content_hash(text: str | None) -> str:
+    return hashlib.sha256((text or "").encode('utf-8')).hexdigest()
+
+
+def fit_embed_description(text: str | None) -> str | None:
+    """Embed descriptions must be non-empty and at most 4096 characters."""
+    if not text or not text.strip():
+        return None
+    if len(text) > EMBED_DESCRIPTION_LIMIT:
+        return text[:EMBED_DESCRIPTION_LIMIT - 1] + "…"
+    return text
 
 # --- Core Bot Class ---
 class TranslationBot(discord.Client):
@@ -51,13 +71,29 @@ class TranslationBot(discord.Client):
         self.translation_clients = {}   # Stores initialized API clients (AsyncOpenAI instances)
         self.enable_remote_fallback = False
         self.enable_ollama_fallback = False
-        # ollama_config不再需要，現在Ollama也通過統一服務系統管理
         self.db: aiosqlite.Connection | None = None
+        # Per-original-message locks: serialise create / edit / delete handling of the same message,
+        # so an edit or delete arriving while the first translation is still running is not lost.
+        self._message_locks: dict[int, list] = {}
+
+    @asynccontextmanager
+    async def _message_lock(self, message_id: int):
+        entry = self._message_locks.get(message_id)
+        if entry is None:
+            entry = self._message_locks[message_id] = [asyncio.Lock(), 0]
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                self._message_locks.pop(message_id, None)
 
     async def setup_hook(self) -> None:
         """Initialize database and load config."""
         await self.initialize_database()
-        self.load_config() # Loads self.translation_services, self.enable_*, self.ollama_config etc.
+        self.load_config()
 
         readable_channels = [cid for cid, type in self.channel_type_map.items() if type in ['standard', 'read_only']]
         logger.info(f'Configuration loaded. Listening for messages in {len(readable_channels)} channels.')
@@ -74,41 +110,18 @@ class TranslationBot(discord.Client):
         else:
             logger.warning("No primary translation service configured.")
 
-        # Initialize remote fallback services
-        if self.enable_remote_fallback:
-            fallback_configs = self.translation_services.get('remote_fallbacks', [])
-            if fallback_configs:
-                logger.info(f"Initializing {len(fallback_configs)} remote fallback service(s)...")
-                for i, fallback_config in enumerate(fallback_configs):
-                    service_id = f"fallback_{i}"
-                    if self._init_openai_client(service_id, fallback_config):
-                        initialized_clients += 1
-            else:
-                logger.warning("Remote fallback enabled, but no fallback configurations found.")
-        else:
-             logger.info("Remote fallback services are disabled.")
+        # Initialize every configured fallback; _service_chain() decides which ones are used
+        # (remote ones need enable_remote_fallback, Ollama ones enable_ollama_fallback).
+        for i, fallback_config in enumerate(self.translation_services.get('remote_fallbacks', [])):
+            if isinstance(fallback_config, dict) and self._init_openai_client(f"fallback_{i}", fallback_config):
+                initialized_clients += 1
+        chain = self._service_chain()
+        logger.info(f"Translation service chain: {chain}")
 
-        # Ollama現在作為remote_fallbacks的一部分，上面已經初始化過
-        if self.enable_ollama_fallback:
-            ollama_found = False
-            if 'remote_fallbacks' in self.translation_services:
-                for config in self.translation_services['remote_fallbacks']:
-                    if config.get('provider') == 'ollama':
-                        ollama_found = True
-                        model = config.get('model', 'N/A')
-                        logger.info(f"Ollama fallback enabled (Model: {model}). Already initialized as part of remote fallbacks.")
-                        break
-            if not ollama_found:
-                logger.warning("Ollama fallback is enabled but no Ollama provider found in remote_fallbacks.")
+        if not chain:
+            logger.error("CRITICAL: No usable translation services are configured. Bot will not translate.")
         else:
-            logger.info("Ollama fallback is disabled.")
-
-        if initialized_clients == 0 and not self.enable_ollama_fallback:
-             logger.error("CRITICAL: No translation services (primary, remote, or Ollama) were successfully configured or initialized. Bot may not translate.")
-        elif initialized_clients == 0 and self.enable_ollama_fallback:
-             logger.warning("No remote translation services initialized. Relying solely on Ollama fallback.")
-        else:
-             logger.info(f"Successfully initialized {initialized_clients} remote translation client(s).")
+            logger.info(f"Successfully initialized {initialized_clients} translation client(s).")
 
         # Remove old client attribute reference if it exists (optional cleanup)
         if hasattr(self, 'openai_client'):
@@ -166,6 +179,14 @@ class TranslationBot(discord.Client):
                 logger.info("Migration to schema v2 complete.")
             await self.db.execute("CREATE INDEX IF NOT EXISTS idx_original_message_id ON message_map (original_message_id)")
             await self.db.execute("CREATE INDEX IF NOT EXISTS idx_translated_message_id ON message_map (translated_message_id)")
+            # Content hash of each translated original, to skip MESSAGE_UPDATE events that don't change text
+            # (Discord sends one when link previews / embeds are resolved).
+            await self.db.execute("""
+                CREATE TABLE IF NOT EXISTS source_messages (
+                    message_id INTEGER PRIMARY KEY,
+                    content_hash TEXT NOT NULL
+                )
+            """)
             await self.db.execute("PRAGMA user_version = 2")
             await self.db.commit()
             logger.info(f"Successfully connected to database '{DB_FILE}' and ensured table exists.")
@@ -229,12 +250,16 @@ class TranslationBot(discord.Client):
                 # Load other settings
                 if 'settings' in config_data and isinstance(config_data['settings'], dict):
                     # self.settings['translation_model'] = config_data['settings'].get('translation_model', self.settings['translation_model']) # Removed as model is per-service
-                    self.settings['max_retries'] = int(config_data['settings'].get('max_retries', self.settings['max_retries']))
-                    self.settings['retry_delay'] = int(config_data['settings'].get('retry_delay', self.settings['retry_delay']))
-                    self.settings['language_separation_threshold'] = int(config_data['settings'].get('language_separation_threshold', self.settings['language_separation_threshold']))
-                    # 加載全局翼譯設定
-                    self.settings['translation_tone'] = config_data['settings'].get('translation_tone', '')
-                    self.settings['special_instructions'] = config_data['settings'].get('special_instructions', '')
+                    raw_settings = config_data['settings']
+                    for key in ('max_retries', 'retry_delay', 'language_separation_threshold'):
+                        if raw_settings.get(key) is None:
+                            continue
+                        try:
+                            self.settings[key] = max(0, int(raw_settings[key]))
+                        except (TypeError, ValueError):
+                            logger.warning(f"Invalid value for settings.{key}: {raw_settings[key]!r}. Using default {self.settings[key]}.")
+                    self.settings['translation_tone'] = str(raw_settings.get('translation_tone') or '')
+                    self.settings['special_instructions'] = str(raw_settings.get('special_instructions') or '')
                     logger.info(f"Successfully loaded general settings (Threshold: {self.settings['language_separation_threshold']}).")
                 else: logger.info(f"No 'settings' section found, using default settings (Threshold: {self.settings['language_separation_threshold']}).")
 
@@ -250,33 +275,18 @@ class TranslationBot(discord.Client):
                     else:
                         logger.warning("Primary translation service configuration ('primary') is missing or invalid.")
 
-                    # Load remote fallback settings
-                    self.enable_remote_fallback = ts_config.get('enable_remote_fallback', False)
-                    if self.enable_remote_fallback:
-                        if 'remote_fallbacks' in ts_config and isinstance(ts_config['remote_fallbacks'], list):
-                            self.translation_services['remote_fallbacks'] = ts_config['remote_fallbacks']
-                            logger.info(f"Remote fallback enabled. Loaded {len(ts_config['remote_fallbacks'])} fallback configurations.")
-                        else:
-                            logger.warning("Remote fallback is enabled but 'remote_fallbacks' list is missing or invalid. Disabling remote fallback.")
-                            self.enable_remote_fallback = False
-                    else:
-                        logger.info("Remote fallback is disabled.")
-
-                    # Ollama現在也作為remote_fallbacks的一部分，檢查是否在fallbacks中
-                    self.enable_ollama_fallback = ts_config.get('enable_ollama_fallback', False)
-                    if self.enable_ollama_fallback:
-                        # 檢查remote_fallbacks中是否有Ollama provider
-                        ollama_found = False
-                        if 'remote_fallbacks' in ts_config and isinstance(ts_config['remote_fallbacks'], list):
-                            for config in ts_config['remote_fallbacks']:
-                                if config.get('provider') == 'ollama':
-                                    ollama_found = True
-                                    logger.info(f"Ollama local fallback enabled as part of remote fallbacks. Model: {config.get('model', 'N/A')}")
-                                    break
-                        if not ollama_found:
-                            logger.warning("Ollama fallback is enabled but no Ollama provider found in remote_fallbacks. It won't be available.")
-                    else:
-                        logger.info("Ollama local fallback is disabled.")
+                    # Load fallback list (always; enable flags are applied in _service_chain)
+                    fallbacks = ts_config.get('remote_fallbacks') or []
+                    if not isinstance(fallbacks, list):
+                        logger.warning("'remote_fallbacks' must be a list. Ignoring it.")
+                        fallbacks = []
+                    self.translation_services['remote_fallbacks'] = fallbacks
+                    self.enable_remote_fallback = bool(ts_config.get('enable_remote_fallback', False))
+                    self.enable_ollama_fallback = bool(ts_config.get('enable_ollama_fallback', False))
+                    has_ollama = any(isinstance(c, dict) and c.get('provider') == 'ollama' for c in fallbacks)
+                    logger.info(f"Loaded {len(fallbacks)} fallback configuration(s). Remote fallback: {self.enable_remote_fallback}, Ollama fallback: {self.enable_ollama_fallback}.")
+                    if self.enable_ollama_fallback and not has_ollama:
+                        logger.warning("Ollama fallback is enabled but no Ollama provider found in remote_fallbacks. It won't be available.")
                 else:
                     logger.warning("Missing or invalid 'translation_services' section in configuration. No translation services loaded.")
 
@@ -352,8 +362,9 @@ class TranslationBot(discord.Client):
             }
         }
         try:
-            # Ensure the directory exists (though it should in this context)
-            os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+            config_dir = os.path.dirname(self.config_path)
+            if config_dir:  # os.makedirs('') raises, so only create when there is a directory part
+                os.makedirs(config_dir, exist_ok=True)
             with open(self.config_path, 'w', encoding='utf-8') as f:
                 yaml.dump(default_config, f, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
             logger.info(f"Example configuration file '{self.config_path}' created with the new translation service structure. Please fill in your information.")
@@ -368,8 +379,15 @@ class TranslationBot(discord.Client):
 
     async def on_message(self, message: discord.Message):
         """Handle new message events, considering channel types."""
+        if message.channel.id not in self.channel_language_map:
+            return
+        async with self._message_lock(message.id):
+            await self._handle_new_message(message)
+
+    async def _handle_new_message(self, message: discord.Message):
         # Initial checks
         if message.author == self.user or message.author.bot: return
+        if message.type not in TRANSLATABLE_MESSAGE_TYPES: return
         source_channel_id = message.channel.id
         if source_channel_id not in self.channel_language_map: return
         source_channel_type = self.channel_type_map.get(source_channel_id)
@@ -417,15 +435,23 @@ class TranslationBot(discord.Client):
         # Check if translation failed completely after all fallbacks
         if translations is None:
             logger.error(f"All translation attempts failed for message {message.id}.")
-            # Optionally notify user or channel, but avoid spamming if failures are frequent
-            # await message.channel.send(f"Sorry {message.author.mention}, translation failed after trying all available services. Please check logs or contact admin.", delete_after=20)
-            return # Stop processing if translation failed
+            await self._mark_failed(message)
+            translations = {}
+            # Still mirror to same-language channels / attachments, if any.
 
-        logger.info(f"Successfully received translation results (potentially via fallback) for message {message.id}.")
+        elif len(translations) < len(target_language_codes):
+            await self._mark_failed(message)
 
         # --- Distribute Translation Results ---
         # Pass the potentially empty dict {} if translation resulted in missing languages
         await self.distribute_translations(message, source_language, translations, writable_target_channels)
+
+    async def _mark_failed(self, message: discord.Message):
+        """React with a warning sign so the author knows some translations failed."""
+        try:
+            await message.add_reaction("⚠️")
+        except discord.HTTPException:
+            pass
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
         """Handle message edit events if message is cached (Fallback)."""
@@ -462,8 +488,21 @@ class TranslationBot(discord.Client):
         author_data = payload.data.get('author', {})
         if author_data.get('bot', False): return
 
-        # --- Check Database for Tracking ---
         if not self.db: logger.error("Database not available in on_raw_message_edit."); return
+        async with self._message_lock(payload.message_id):
+            await self._handle_edit(payload, source_channel_id, new_content)
+
+    async def _handle_edit(self, payload: discord.RawMessageUpdateEvent, source_channel_id: int, new_content: str):
+        # Skip updates that don't change the text (embed unfurls, pins, flags...).
+        new_hash = content_hash(new_content)
+        try:
+            async with self.db.execute("SELECT content_hash FROM source_messages WHERE message_id = ?", (payload.message_id,)) as cur:
+                row = await cur.fetchone()
+            if row and row[0] == new_hash:
+                logger.debug(f"Edit of {payload.message_id} did not change content. Skipping.")
+                return
+        except Exception as e:
+            logger.error(f"Error reading content hash for {payload.message_id}: {e}")
 
         tracked_translations = []
         try:
@@ -489,8 +528,8 @@ class TranslationBot(discord.Client):
 
         logger.info(f"Re-translating edited content to languages: {target_language_codes}")
 
-        new_translations = {}
-        if target_language_codes and new_content:
+        new_translations = {lang: "" for lang in target_language_codes}  # Text removed: clear translations
+        if target_language_codes and new_content.strip():
             # --- Perform Re-translation using Fallback System ---
             new_translations = await self.translate_with_fallback(
                 text=new_content,
@@ -506,13 +545,25 @@ class TranslationBot(discord.Client):
 
         # Update the messages using the fetched tracking info
         await self.update_translated_messages(payload.message_id, new_translations, tracked_translations)
+        await self._store_content_hash(payload.message_id, new_content)
+
+    async def _store_content_hash(self, message_id: int, text: str | None):
+        if not self.db:
+            return
+        try:
+            await self.db.execute("INSERT OR REPLACE INTO source_messages (message_id, content_hash) VALUES (?, ?)",
+                                  (message_id, content_hash(text)))
+            await self.db.commit()
+        except Exception as e:
+            logger.error(f"Failed to store content hash for {message_id}: {e}")
 
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
         """When an original message is deleted, delete all of its translated copies."""
         if payload.channel_id not in self.channel_language_map:
             return
-        await self.delete_translated_messages([payload.message_id])
+        async with self._message_lock(payload.message_id):
+            await self.delete_translated_messages([payload.message_id])
 
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
         """Bulk deletes (e.g. moderation purges) also remove translated copies."""
@@ -525,6 +576,13 @@ class TranslationBot(discord.Client):
         if not self.db or not original_message_ids:
             return
         placeholders = ",".join("?" for _ in original_message_ids)
+        try:
+            # A deleted message may itself be one of our translated copies: just forget it.
+            await self.db.execute(f"DELETE FROM message_map WHERE translated_message_id IN ({placeholders})", original_message_ids)
+            await self.db.execute(f"DELETE FROM source_messages WHERE message_id IN ({placeholders})", original_message_ids)
+            await self.db.commit()
+        except Exception as e:
+            logger.error(f"Failed to clean up mappings for deleted messages: {e}")
         try:
             async with self.db.execute(
                 f"SELECT original_message_id, translated_message_id, target_channel_id FROM message_map WHERE original_message_id IN ({placeholders})",
@@ -556,67 +614,6 @@ class TranslationBot(discord.Client):
             await self.db.commit()
         except Exception as e:
             logger.error(f"Failed to remove mappings for deleted messages: {e}", exc_info=True)
-
-    # Note: translate_text_with_openai is kept as it was used internally by the old on_message/on_edit logic.
-    # The new logic uses _translate_with_service internally. We can potentially remove translate_text_with_openai
-    # later if no other part of the code relies on it directly. For now, it remains but is unused by the main flow.
-    async def translate_text_with_openai(self, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
-        """[DEPRECATED by translate_with_fallback] Translates text using the (legacy) single configured OpenAI client."""
-        logger.warning("translate_text_with_openai called directly. This method is deprecated in favor of translate_with_fallback.")
-        # Attempt to use the primary client if available, mimicking old behavior somewhat
-        if 'primary' in self.translation_clients:
-             logger.debug("Forwarding deprecated call to _translate_with_service using 'primary' client.")
-             return await self._translate_with_service('primary', text, source_lang, target_langs)
-        else:
-             logger.error("Deprecated translate_text_with_openai called, but no 'primary' client is initialized.")
-             return None
-
-        # --- The original logic below is now effectively superseded by _translate_with_service ---
-        # if not self.openai_client: logger.error("OpenAI client not initialized."); return None
-        # model_name = self.settings.get('translation_model', 'google/gemma-3-27b-it')
-        # system_prompt = f"""You are an expert multilingual translator. Translate the user's text from {source_lang} into the following languages: {', '.join(target_langs)}.
-# Respond ONLY with a valid JSON object containing the translations. The JSON object should have language codes (exactly as provided: {', '.join(target_langs)}) as keys and the corresponding translated text as string values.
-# Example format for targets {target_langs}: {{ "{target_langs[0]}": "translation for {target_langs[0]}", "{target_langs[1]}": "translation for {target_langs[1]}" }}
-# Ensure the output is nothing but the JSON object. Do not include any explanations, markdown formatting around the JSON, or introductory text. Preserve original formatting like markdown (e.g., bold, italics) within the translated strings where appropriate, but prioritize accurate translation. If the input text is empty or contains only whitespace, return an empty JSON object {{}}.
-# Target languages: {target_langs}"""
-#         user_prompt = text if text else ""
-#         content_str = None
-#         try:
-#             response = await self.openai_client.chat.completions.create(
-#                 model=model_name, messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-#                 response_format={"type": "json_object"}, temperature=0.5, max_tokens=1500 )
-#             content_str = response.choices[0].message.content
-#             if not content_str: logger.error("API response successful, but content is empty."); return None
-#             # Clean Markdown
-#             cleaned_content_str = content_str.strip()
-#             if cleaned_content_str.startswith("```json"): cleaned_content_str = cleaned_content_str[len("```json"):].strip()
-#             if cleaned_content_str.startswith("```"): cleaned_content_str = cleaned_content_str[len("```"):].strip()
-#             if cleaned_content_str.endswith("```"): cleaned_content_str = cleaned_content_str[:-len("```")].strip()
-#             if not cleaned_content_str: logger.error("Content is empty after cleaning Markdown symbols."); logger.debug(f"Original content_str: {content_str}"); return None
-#             translations = json.loads(cleaned_content_str)
-#             if not isinstance(translations, dict): logger.error(f"Parsed content is not a valid JSON object: {translations}"); return None
-#             # Fill missing
-#             missing_langs = [lang for lang in target_langs if lang not in translations]
-#             if missing_langs:
-#                 logger.warning(f"API response missing translations for some languages: {missing_langs}")
-#                 for lang in missing_langs: translations[lang] = f"[{lang.upper()} translation missing]"
-#             # Filter extra
-#             filtered_translations = {k: v for k, v in translations.items() if k in target_langs}
-#             return filtered_translations
-#         except json.JSONDecodeError as e:
-#             logger.error(f"Failed to parse API response JSON: {e}")
-#             original_content_to_log = content_str if content_str is not None else "[Could not get raw response content]"
-#             logger.error(f"Raw response content: {original_content_to_log}")
-#             return None
-#         except (AttributeError, IndexError, TypeError) as e:
-#              logger.error(f"Error processing API response structure: {e}")
-#              response_to_log = response if 'response' in locals() else "[Could not get response object]"
-#              logger.debug(f"Full API response object: {response_to_log}")
-#              return None
-#         except Exception as e:
-#             logger.error(f"Unexpected error during translation using OpenAI library: {e}", exc_info=True)
-#             return None
-
 
     async def _resolve_reply_context(self, original_message: discord.Message) -> dict | None:
         """
@@ -696,7 +693,7 @@ class TranslationBot(discord.Client):
                 if target_channel and isinstance(target_channel, discord.TextChannel) and channel_type in ['standard', 'write_only']:
                     # Create embed with translated text (or None if no text)
                     embed_to_send = discord.Embed(
-                        description=translated_text if translated_text and translated_text.strip() else None,
+                        description=fit_embed_description(translated_text),
                         color=discord.Color.blue()
                     )
                     # Set author field
@@ -791,6 +788,8 @@ class TranslationBot(discord.Client):
                 try: await self.db.rollback()
                 except Exception as e_roll: logger.error(f"Database rollback failed: {e_roll}")
 
+            await self._store_content_hash(original_message.id, original_message.content)
+
         logger.info(f"Finished distributing messages for original message {original_message.id}.")
 
     def calculate_effective_length(self, text: str) -> int:
@@ -847,7 +846,7 @@ class TranslationBot(discord.Client):
                     # Create a new embed by copying, ensuring other fields (author, image, links) are preserved
                     new_embed = original_embed.copy()
                     # Update only the description with the new translation (or None if no text)
-                    new_embed.description = new_text if new_text and new_text.strip() else None
+                    new_embed.description = fit_embed_description(new_text)
                     # --- End Modification ---
                     await translated_message.edit(embed=new_embed)
                     logger.info(f"Successfully edited translated message {translated_message_id} in channel '{target_channel.name}' for language {lang_code}.")
@@ -930,144 +929,77 @@ class TranslationBot(discord.Client):
             logger.error(f"Failed to initialize {service_id} client ({config.get('provider', 'unknown')}): {e}", exc_info=True)
             return False
 
-    async def translate_with_fallback(self, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
-        """Attempts translation using primary, then remote fallbacks, then Ollama."""
-        if not text or not target_langs:
-            logger.warning("translate_with_fallback called with empty text or target_langs.")
-            return {} # Return empty dict for consistency
+    def _service_chain(self) -> list[str]:
+        """
+        Ordered list of service IDs to try: primary first, then the configured fallbacks in order.
+        Non-Ollama fallbacks are gated by enable_remote_fallback; Ollama fallbacks by
+        enable_ollama_fallback (or enable_remote_fallback, for backwards compatibility).
+        Each service appears at most once.
+        """
+        chain = []
+        if 'primary' in self.translation_clients:
+            chain.append('primary')
+        for i, cfg in enumerate(self.translation_services.get('remote_fallbacks', [])):
+            service_id = f"fallback_{i}"
+            if service_id not in self.translation_clients:
+                continue
+            is_ollama = isinstance(cfg, dict) and cfg.get('provider') == 'ollama'
+            if is_ollama and (self.enable_ollama_fallback or self.enable_remote_fallback):
+                chain.append(service_id)
+            elif not is_ollama and self.enable_remote_fallback:
+                chain.append(service_id)
+        return chain
 
-        # --- Language Separation Logic ---
+    async def _translate_langs_via_chain(self, text: str, source_lang: str, target_langs: list[str]) -> dict:
+        """Walk the service chain; each next service is asked only for the languages still missing."""
+        results = {}
+        remaining = list(target_langs)
+        for service_id in self._service_chain():
+            if not remaining:
+                break
+            provider = self.translation_clients[service_id].get('provider', 'unknown')
+            logger.info(f"Attempting translation of {remaining} with service '{service_id}' ({provider})...")
+            result = await self._translate_with_service(service_id, text, source_lang, remaining)
+            if result:
+                results.update(result)
+                remaining = [lang for lang in remaining if lang not in results]
+                if remaining:
+                    logger.warning(f"Service '{service_id}' ({provider}) did not return: {remaining}. Trying next service.")
+            else:
+                logger.warning(f"Service '{service_id}' ({provider}) failed.")
+        return results
+
+    async def translate_with_fallback(self, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
+        """
+        Translate text into target_langs using primary -> remote fallbacks -> Ollama.
+        Returns a dict containing ONLY the languages that were translated successfully
+        (no placeholder strings), {} for empty input, or None if every language failed.
+        """
+        if not text or not text.strip() or not target_langs:
+            return {}
+
+        if not self._service_chain():
+            logger.error("No translation services are available.")
+            return None
+
         effective_length = self.calculate_effective_length(text)
-        threshold = self.settings.get('language_separation_threshold', 800) # Get threshold from settings
+        threshold = self.settings.get('language_separation_threshold', 1200)
         logger.debug(f"Effective length: {effective_length}, Threshold: {threshold}")
 
         if effective_length > threshold:
             logger.info(f"Text effective length ({effective_length}) exceeds threshold ({threshold}). Processing languages separately.")
-            combined_translations = {}
-            successful_langs = []
-            failed_langs = []
-
+            results = {}
             for lang in target_langs:
-                logger.info(f"Separated processing: Translating to '{lang}'...")
-                single_lang_target = [lang]
-                single_translation = None
-
-                # Try primary service for this single language
-                if 'primary' in self.translation_clients:
-                    single_translation = await self._translate_with_service('primary', text, source_lang, single_lang_target)
-                    if single_translation is None: logger.warning(f"Separated processing: Primary service failed for '{lang}'.")
-
-                # Try remote fallbacks if primary failed
-                if single_translation is None and self.enable_remote_fallback and 'remote_fallbacks' in self.translation_services:
-                    num_fallbacks = len(self.translation_services['remote_fallbacks'])
-                    for i in range(num_fallbacks):
-                        service_id = f"fallback_{i}"
-                        if service_id in self.translation_clients:
-                            provider = self.translation_clients[service_id].get('provider', 'unknown')
-                            logger.info(f"Separated processing: Trying remote fallback {i+1}/{num_fallbacks} ({provider}) for '{lang}'...")
-                            single_translation = await self._translate_with_service(service_id, text, source_lang, single_lang_target)
-                            if single_translation is not None:
-                                logger.info(f"Separated processing: Remote fallback {service_id} ({provider}) succeeded for '{lang}'.")
-                                break # Stop trying fallbacks for this language if one succeeds
-                            else:
-                                logger.warning(f"Separated processing: Remote fallback {service_id} ({provider}) failed for '{lang}'.")
-
-                # Try Ollama if remote fallbacks failed (or weren't enabled/configured)
-                if single_translation is None and self.enable_ollama_fallback:
-                    # Ollama現在也可以通過統一服務系統來處理
-                    # 先查找Ollama service
-                    ollama_service_id = None
-                    if 'remote_fallbacks' in self.translation_services:
-                        for idx, config in enumerate(self.translation_services['remote_fallbacks']):
-                            if config.get('provider') == 'ollama':
-                                ollama_service_id = f"fallback_{idx}"
-                                break
-                    
-                    if ollama_service_id and ollama_service_id in self.translation_clients:
-                        logger.info(f"Separated processing: Trying Ollama fallback for '{lang}'...")
-                        single_translation = await self._translate_with_service(ollama_service_id, text, source_lang, single_lang_target)
-                        if single_translation is not None:
-                            logger.info(f"Separated processing: Ollama fallback succeeded for '{lang}'.")
-                        else:
-                            logger.warning(f"Separated processing: Ollama fallback failed for '{lang}'.")
-                    else:
-                        logger.warning(f"Ollama fallback is enabled but no Ollama service found in fallbacks for '{lang}'.")
-                        # 備用：如果不想修改config，也可以繼續使用舊方法
-                        # single_translation = await self.translate_text_with_ollama(text, source_lang, single_lang_target)
-
-                # Combine results
-                if single_translation is not None and lang in single_translation:
-                    combined_translations[lang] = single_translation[lang]
-                    successful_langs.append(lang)
-                else:
-                    logger.error(f"Separated processing: All attempts failed for language '{lang}'.")
-                    failed_langs.append(lang)
-                    combined_translations[lang] = f"[{lang.upper()} translation failed]" # Add placeholder for failed ones
-
-            logger.info(f"Finished separated language processing. Success: {successful_langs}, Failed: {failed_langs}")
-            return combined_translations # Return combined results, including placeholders for failures
-
-        # --- Original Logic (if below threshold) ---
+                results.update(await self._translate_langs_via_chain(text, source_lang, [lang]))
         else:
-            logger.info(f"Text effective length ({effective_length}) is within threshold ({threshold}). Processing all languages together.")
-            # 1. Try Primary Service
-            if 'primary' in self.translation_clients:
-                logger.info(f"Attempting translation with primary service (ID: primary)...")
-                result = await self._translate_with_service('primary', text, source_lang, target_langs) # Correctly indented now
-                if result is not None: # Check for None explicitly, as {} is a valid (empty) result
-                    logger.info("Primary translation service succeeded.")
-                    return result # Return immediately if primary succeeds
-                else:
-                    logger.warning("Primary translation service failed.")
-            else: # Correctly indented else corresponding to 'if primary in ...'
-                logger.error("Primary translation service client not initialized. Cannot attempt primary translation.")
-                # Do not return here, proceed to fallbacks
+            results = await self._translate_langs_via_chain(text, source_lang, target_langs)
 
-            # 2. Try Remote Fallback Services (if enabled and primary failed or wasn't available)
-            if self.enable_remote_fallback and 'remote_fallbacks' in self.translation_services:
-                num_fallbacks = len(self.translation_services['remote_fallbacks']) # Correctly indented
-                logger.info(f"Attempting translation with {num_fallbacks} remote fallback service(s)...") # Correctly indented
-                for i in range(num_fallbacks): # Correctly indented
-                    service_id = f"fallback_{i}" # Correctly indented
-                    if service_id in self.translation_clients: # Correctly indented
-                        provider = self.translation_clients[service_id].get('provider', 'unknown') # Correctly indented
-                        logger.info(f"Attempting translation with remote fallback service {i+1}/{num_fallbacks} (ID: {service_id}, Provider: {provider})...") # Correctly indented
-                        result = await self._translate_with_service(service_id, text, source_lang, target_langs) # Correctly indented
-                        if result is not None: # Correctly indented
-                            logger.info(f"Remote fallback service {service_id} ({provider}) succeeded.") # Correctly indented
-                            return result # Correctly indented
-                        else: # Correctly indented
-                            logger.warning(f"Remote fallback service {service_id} ({provider}) failed.") # Correctly indented
-                    else: # Correctly indented
-                        logger.warning(f"Remote fallback service {service_id} was configured but not initialized. Skipping.") # Correctly indented
-
-            # 3. Try Ollama Local Fallback (if enabled and previous steps failed)
-            if self.enable_ollama_fallback:
-                # Ollama現在也可以通過統一服務系統來處理
-                # 先查找Ollama service
-                ollama_service_id = None
-                if 'remote_fallbacks' in self.translation_services:
-                    for idx, config in enumerate(self.translation_services['remote_fallbacks']):
-                        if config.get('provider') == 'ollama':
-                            ollama_service_id = f"fallback_{idx}"
-                            break
-                
-                if ollama_service_id and ollama_service_id in self.translation_clients:
-                    logger.info("Attempting translation with Ollama local fallback...") # Correctly indented
-                    result = await self._translate_with_service(ollama_service_id, text, source_lang, target_langs) # Correctly indented
-                    if result is not None: # Correctly indented
-                        logger.info("Ollama local fallback succeeded.") # Correctly indented
-                        return result # Correctly indented
-                    else: # Correctly indented
-                        logger.warning("Ollama local fallback failed.") # Correctly indented
-                else:
-                    logger.warning("Ollama fallback is enabled but no Ollama service found in fallbacks.")
-                    # 備用：如果不想修改config，也可以繼續使用舊方法
-                    # result = await self.translate_text_with_ollama(text, source_lang, target_langs)
-
-            # All services failed if we reach here
-            logger.error("All configured translation services (primary, remote fallbacks, Ollama) failed.")
-        return None # Indicate total failure
+        failed = [lang for lang in target_langs if lang not in results]
+        if failed:
+            logger.error(f"All translation services failed for languages: {failed}")
+        if not results:
+            return None
+        return results
 
     async def _translate_with_service(self, service_id: str, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
         """Calls one service, retrying up to settings.max_retries times with settings.retry_delay seconds between attempts."""
@@ -1075,15 +1007,66 @@ class TranslationBot(discord.Client):
         retry_delay = max(0, float(self.settings.get('retry_delay', 0)))
         for attempt in range(max_retries + 1):
             result = await self._translate_once(service_id, text, source_lang, target_langs)
-            if result is not None:
+            if result:
                 return result
             if attempt < max_retries:
                 logger.info(f"Service '{service_id}' attempt {attempt + 1}/{max_retries + 1} failed. Retrying in {retry_delay}s...")
                 await asyncio.sleep(retry_delay)
         return None
 
+    def _build_system_prompt(self, source_lang: str, target_langs: list[str]) -> str:
+        example = ", ".join(f'"{lang}": "translation for {lang}"' for lang in target_langs[:2])
+        prompt = f"""You are an expert multilingual translator. Translate the user's text from {source_lang} into the following languages: {', '.join(target_langs)}.
+Respond ONLY with a valid JSON object containing the translations. The JSON object should have language codes (exactly as provided: {', '.join(target_langs)}) as keys and the corresponding translated text as string values.
+Example format: {{ {example} }}
+Ensure the output is nothing but the JSON object. Do not include any explanations, markdown formatting around the JSON, or introductory text. Preserve original formatting like markdown (e.g., bold, italics), Discord mentions (<@123>, <#123>, <:emoji:123>), URLs and code blocks unchanged within the translated strings where appropriate, but prioritize accurate translation."""
+        if self.settings.get('translation_tone'):
+            prompt += f"\n\nTone requirement: {self.settings['translation_tone']}"
+        if self.settings.get('special_instructions'):
+            prompt += f"\n\nAdditional instructions: {self.settings['special_instructions']}"
+        return prompt
+
+    @staticmethod
+    def _parse_translation_json(content_str: str, target_langs: list[str], service_label: str) -> dict | None:
+        """
+        Parse a model response into {lang: translation}. Tolerates ```json fences and leading/trailing
+        chatter. Returns only valid, non-empty string translations for requested languages, or None.
+        """
+        if not content_str:
+            logger.error(f"Empty response content from {service_label}.")
+            return None
+        cleaned = content_str.strip()
+        cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned)
+        cleaned = re.sub(r'\s*```$', '', cleaned).strip()
+
+        translations = None
+        try:
+            translations = json.loads(cleaned)
+        except json.JSONDecodeError:
+            # Fall back to the outermost {...} block in the text.
+            start, end = cleaned.find('{'), cleaned.rfind('}')
+            if start != -1 and end > start:
+                try:
+                    translations = json.loads(cleaned[start:end + 1])
+                except json.JSONDecodeError as e:
+                    logger.error(f"Failed to parse JSON from {service_label}: {e}")
+            else:
+                logger.error(f"No JSON object found in response from {service_label}.")
+        if not isinstance(translations, dict):
+            if translations is not None:
+                logger.error(f"Response from {service_label} is not a JSON object.")
+            logger.debug(f"Raw response from {service_label}: {content_str}")
+            return None
+
+        final = {lang: translations[lang] for lang in target_langs
+                 if isinstance(translations.get(lang), str) and translations[lang].strip()}
+        missing = [lang for lang in target_langs if lang not in final]
+        if missing:
+            logger.warning(f"{service_label} response missing or invalid translations for: {missing}")
+        return final or None
+
     async def _translate_once(self, service_id: str, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
-        """Uses a specific initialized OpenAI-compatible service for translation (single attempt)."""
+        """Single translation attempt with one service. Returns the successfully translated subset, or None."""
         if service_id not in self.translation_clients:
             logger.error(f"Translation service '{service_id}' not initialized or found.")
             return None
@@ -1092,388 +1075,74 @@ class TranslationBot(discord.Client):
         client = service_info['client']
         model = service_info['model']
         provider = service_info['provider']
-        
-        # Ollama特殊處理
+        label = f"service '{service_id}' ({provider})"
+
         if provider == 'ollama':
             return await self._translate_with_ollama_logic(service_info, text, source_lang, target_langs)
 
         if not client or not model:
-            logger.error(f"Client or model missing for service '{service_id}' ({provider}).")
+            logger.error(f"Client or model missing for {label}.")
             return None
-
-        logger.debug(f"Using service '{service_id}' ({provider}) with model '{model}'")
-
-        # --- Dynamically construct the example format for the prompt ---
-        example_pairs = []
-        if len(target_langs) >= 1:
-            example_pairs.append(f'"{target_langs[0]}": "translation for {target_langs[0]}"')
-        if len(target_langs) >= 2:
-            example_pairs.append(f'"{target_langs[1]}": "translation for {target_langs[1]}"')
-        # Add more examples if desired, or handle the case of 0 target_langs if necessary
-        example_format_str = f"{{ {', '.join(example_pairs)} }}" if example_pairs else "{}"
-        # --- End dynamic example construction ---
-
-        # Construct the prompt using the dynamic example
-        system_prompt = f"""You are an expert multilingual translator. Translate the user's text from {source_lang} into the following languages: {', '.join(target_langs)}.
-Respond ONLY with a valid JSON object containing the translations. The JSON object should have language codes (exactly as provided: {', '.join(target_langs)}) as keys and the corresponding translated text as string values.
-Example format for targets {target_langs}: {example_format_str}
-Ensure the output is nothing but the JSON object. Do not include any explanations, markdown formatting around the JSON, or introductory text. Preserve original formatting like markdown (e.g., bold, italics) within the translated strings where appropriate, but prioritize accurate translation. If the input text is empty or contains only whitespace, return an empty JSON object {{}}.
-Target languages: {target_langs}"""
-        
-        # 全局設定應用
-        if self.settings.get('translation_tone'):
-            system_prompt += f"\n\nTone requirement: {self.settings['translation_tone']}"
-        
-        if self.settings.get('special_instructions'):
-            system_prompt += f"\n\nAdditional instructions: {self.settings['special_instructions']}"
-        user_prompt = text if text else ""
-        content_str = None
 
         try:
             response = await client.chat.completions.create(
                 model=model,
-                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                messages=[{"role": "system", "content": self._build_system_prompt(source_lang, target_langs)},
+                          {"role": "user", "content": text}],
                 response_format={"type": "json_object"},
                 temperature=0.5,
-                max_tokens=4000 # Consider making this configurable per service later if needed
+                max_tokens=4000,
             )
-            content_str = response.choices[0].message.content
-            if not content_str:
-                logger.error(f"API response from service '{service_id}' ({provider}) successful, but content is empty.")
-                return None # Treat empty content as failure for this service
-
-            # Clean potential Markdown formatting around JSON
-            cleaned_content_str = content_str.strip()
-            if cleaned_content_str.startswith("```json"): cleaned_content_str = cleaned_content_str[len("```json"):].strip()
-            if cleaned_content_str.startswith("```"): cleaned_content_str = cleaned_content_str[len("```"):].strip()
-            if cleaned_content_str.endswith("```"): cleaned_content_str = cleaned_content_str[:-len("```")].strip()
-
-            if not cleaned_content_str:
-                logger.error(f"Content from service '{service_id}' ({provider}) is empty after cleaning Markdown symbols.")
-                logger.debug(f"Original content_str from {service_id}: {content_str}")
+            if not response.choices:
+                logger.error(f"No choices returned by {label}.")
                 return None
-
-            # Parse JSON with fallback for truncation
-            translations = None
-            try:
-                translations = json.loads(cleaned_content_str)
-            except json.JSONDecodeError as e:
-                logger.warning(f"Initial JSON parsing failed for service '{service_id}' ({provider}): {e}. Possible truncation. Attempting recovery.")
-                logger.debug(f"Raw content before recovery attempt: {cleaned_content_str}")
-                # Attempt to find the last valid JSON object part
-                last_brace_index = cleaned_content_str.rfind('}')
-                if last_brace_index != -1:
-                    truncated_json_str = cleaned_content_str[:last_brace_index + 1]
-                    # Add heuristics: Check if it looks somewhat like a JSON object ending
-                    if '"' in truncated_json_str and ':' in truncated_json_str:
-                        logger.info(f"Attempting to parse potentially truncated JSON: {truncated_json_str}")
-                        try:
-                            translations = json.loads(truncated_json_str)
-                            logger.info(f"Successfully parsed truncated JSON from service '{service_id}' ({provider}).")
-                        except json.JSONDecodeError as e_recovery:
-                            logger.error(f"Failed to parse even the truncated JSON from service '{service_id}' ({provider}): {e_recovery}")
-                            logger.debug(f"Truncated string attempted: {truncated_json_str}")
-                            # Optional: Add regex fallback here if needed as a last resort
-                            # json_match = re.search(r'\{.*\}', cleaned_content_str, re.DOTALL) ... etc.
-                    else:
-                         logger.error(f"Truncated string for service '{service_id}' ({provider}) does not appear to be a valid JSON fragment ending.")
-                         logger.debug(f"Truncated string attempted: {truncated_json_str}")
-
-                else:
-                    logger.error(f"Could not find a closing brace '}}' in the response from service '{service_id}' ({provider}) to attempt recovery.")
-
-                if translations is None: # If recovery failed
-                     return None # Give up for this service
-
-            # --- End JSON Parsing Fallback ---
-
-            if not isinstance(translations, dict):
-                logger.error(f"Parsed content from service '{service_id}' ({provider}) is not a valid JSON object (even after potential recovery): {translations}")
-                return None
-
-            # Validate and filter response (ensure all target langs are present, filter extras)
-            final_translations = {}
-            missing_langs = []
-            for lang in target_langs:
-                if lang in translations and isinstance(translations[lang], str):
-                    final_translations[lang] = translations[lang]
-                else:
-                    missing_langs.append(lang)
-                    final_translations[lang] = f"[{lang.upper()} translation missing or invalid]" # Placeholder
-
-            if missing_langs:
-                logger.warning(f"Service '{service_id}' ({provider}) response missing or invalid translations for: {missing_langs}")
-
-            # Log if extra languages were returned (optional)
-            extra_langs = [k for k in translations if k not in target_langs]
-            if extra_langs:
-                logger.debug(f"Service '{service_id}' ({provider}) returned extra languages not requested: {extra_langs}")
-
-            return final_translations # Return the validated/filtered dictionary
-
-        # except json.JSONDecodeError as e: # This is now handled by the try/except block above
-        #     logger.error(f"Failed to parse JSON response from service '{service_id}' ({provider}): {e}")
-        #     original_content_to_log = content_str if content_str is not None else "[Could not get raw response content]"
-        #     logger.error(f"Raw response content from {service_id}: {original_content_to_log}")
-        #     return None
-        except (openai.APIError, openai.APIConnectionError, openai.RateLimitError, openai.AuthenticationError, openai.APITimeoutError, openai.BadRequestError) as e: # Added Timeout/BadRequest
-             # Catch specific OpenAI errors (or compatible errors)
-             logger.error(f"API error with service '{service_id}' ({provider}): {type(e).__name__} - Status: {getattr(e, 'status_code', 'N/A')} - {e}")
-             return None
-        except (AttributeError, IndexError, TypeError) as e:
-             logger.error(f"Error processing API response structure from service '{service_id}' ({provider}): {e}")
-             response_to_log = response if 'response' in locals() else "[Could not get response object]"
-             logger.debug(f"Full API response object from {service_id}: {response_to_log}")
-             return None
+            return self._parse_translation_json(response.choices[0].message.content, target_langs, label)
+        except (openai.APIError, openai.APIConnectionError, openai.RateLimitError, openai.AuthenticationError, openai.APITimeoutError, openai.BadRequestError) as e:
+            logger.error(f"API error with {label}: {type(e).__name__} - Status: {getattr(e, 'status_code', 'N/A')} - {e}")
+            return None
         except Exception as e:
-            # Catch any other unexpected errors
-            logger.error(f"Unexpected error during translation with service '{service_id}' ({provider}): {e}", exc_info=True)
+            logger.error(f"Unexpected error during translation with {label}: {e}", exc_info=True)
             return None
 
     async def _translate_with_ollama_logic(self, service_info: dict, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
-        """Ollama專用的翼譯逻輯"""
+        """Translation via Ollama's native /api/generate endpoint."""
         config = service_info['config']
         base_url = config.get('base_url')
         model = config.get('model')
-        timeout_seconds = config.get('timeout', 30)
-        
-        if not base_url or not model:
-            logger.error(f"Ollama base_url or model is not configured for service '{service_info.get('provider')}'.")
-            return None
-            
-        # Construct the prompt for Ollama (similar structure, might need tuning per model)
-        system_prompt = f"""You are an expert multilingual translator. Translate the text from {source_lang} into the following languages: {', '.join(target_langs)}.
-Respond ONLY with a valid JSON object containing the translations. Format: {{"lang_code": "translation"}}
-Example for targets {target_langs}: {{ "{target_langs[0]}": "translation for {target_langs[0]}", "{target_langs[1]}": "translation for {target_langs[1]}" }}
-Ensure the output is nothing but the JSON object. Do not include explanations or introductory text."""
-        
-        # 全局設定應用
-        if self.settings.get('translation_tone'):
-            system_prompt += f"\n\nTone: {self.settings['translation_tone']}"
-        
-        if self.settings.get('special_instructions'):
-            system_prompt += f"\n\nAdditional instructions: {self.settings['special_instructions']}"
-
-        full_prompt = f"{system_prompt}\n\nText to translate:\n{text}"
-        api_endpoint = f"{base_url.rstrip('/')}/api/generate" # Use /api/generate for non-streaming
-
-        logger.debug(f"Sending request to Ollama: Endpoint={api_endpoint}, Model={model}")
-
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_seconds)) as session:
-                async with session.post(
-                    api_endpoint,
-                    json={"model": model, "prompt": full_prompt, "stream": False, "format": "json"}, # Request JSON format directly if model supports it
-                ) as response:
-                    response_text = await response.text() # Get text first for logging
-                    if response.status != 200:
-                        logger.error(f"Ollama API error: Status {response.status}, Response: {response_text}")
-                        return None
-
-                    # Attempt to parse the JSON response
-                    try:
-                        result = json.loads(response_text)
-                        # Ollama's non-streaming JSON response is typically in result['response'] as a stringified JSON
-                        response_content_str = result.get('response')
-                        if not response_content_str:
-                             logger.error("Ollama response key 'response' is missing or empty.")
-                             logger.debug(f"Full Ollama JSON result: {result}")
-                             return None
-
-                        # Parse the inner JSON string
-                        translations = json.loads(response_content_str)
-                        if not isinstance(translations, dict):
-                            logger.error(f"Parsed inner content from Ollama is not a dict: {translations}")
-                            return None
-
-                        # Validate and filter response (similar to _translate_with_service)
-                        final_translations = {}
-                        missing_langs = []
-                        for lang in target_langs:
-                            if lang in translations and isinstance(translations[lang], str):
-                                final_translations[lang] = translations[lang]
-                            else:
-                                missing_langs.append(lang)
-                                final_translations[lang] = f"[{lang.upper()} translation missing or invalid]"
-
-                        if missing_langs:
-                            logger.warning(f"Ollama response missing or invalid translations for: {missing_langs}")
-
-                        return final_translations
-
-                    except json.JSONDecodeError as e:
-                        logger.error(f"Failed to parse JSON from Ollama response: {e}")
-                        # Try regex as a fallback if direct JSON parsing fails (e.g., model didn't respect format="json")
-                        logger.info("Attempting regex fallback for Ollama JSON extraction...")
-                        json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
-                        if json_match:
-                            json_str = json_match.group(0)
-                            try:
-                                translations = json.loads(json_str)
-                                if isinstance(translations, dict):
-                                     # Validate and filter again
-                                    final_translations = {}
-                                    missing_langs = []
-                                    for lang in target_langs:
-                                        if lang in translations and isinstance(translations[lang], str):
-                                            final_translations[lang] = translations[lang]
-                                        else:
-                                            missing_langs.append(lang)
-                                            final_translations[lang] = f"[{lang.upper()} translation missing or invalid]"
-                                    if missing_langs: logger.warning(f"Ollama (regex fallback) missing/invalid translations for: {missing_langs}")
-                                    logger.info("Ollama regex fallback JSON extraction successful.")
-                                    return final_translations
-                                else:
-                                     logger.error("Ollama regex fallback extracted content is not a dict.")
-                            except json.JSONDecodeError as e_regex:
-                                logger.error(f"Failed to parse JSON even from regex fallback: {e_regex}")
-                                logger.debug(f"Ollama raw response (regex failed): {response_text}")
-                                return None
-                        else:
-                            logger.error("Could not find any JSON object in Ollama response via regex.")
-                            logger.debug(f"Ollama raw response (regex failed): {response_text}")
-                            return None
-                    except Exception as e_inner:
-                         logger.error(f"Error processing Ollama response content: {e_inner}")
-                         logger.debug(f"Ollama raw response: {response_text}")
-                         return None
-
-        except aiohttp.ClientConnectorError as e:
-            logger.error(f"Ollama connection error: Could not connect to {api_endpoint}. Is Ollama running? Error: {e}")
-            return None
-        except asyncio.TimeoutError:
-             logger.error(f"Ollama request timed out after {timeout_seconds} seconds.")
-             return None
-        except aiohttp.ClientError as e:
-            logger.error(f"Ollama client error: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"Unexpected error during Ollama translation: {e}", exc_info=True)
-            return None
-        
-    async def translate_text_with_ollama(self, text: str, source_lang: str, target_langs: list[str]) -> dict | None:
-        """Translates text using a local Ollama model via its API."""
-        if not self.ollama_config:
-            logger.error("Ollama configuration is missing. Cannot use Ollama fallback.")
-            return None
-
-        base_url = self.ollama_config.get('base_url')
-        model = self.ollama_config.get('model')
-        timeout_seconds = self.ollama_config.get('timeout', 30)
+        timeout_seconds = config.get('timeout', 90)
 
         if not base_url or not model:
             logger.error("Ollama base_url or model is not configured.")
             return None
 
-        # Construct the prompt for Ollama (similar structure, might need tuning per model)
-        system_prompt = f"""You are an expert multilingual translator. Translate the text from {source_lang} into the following languages: {', '.join(target_langs)}.
-Respond ONLY with a valid JSON object containing the translations. Format: {{"lang_code": "translation"}}
-Example for targets {target_langs}: {{ "{target_langs[0]}": "translation for {target_langs[0]}", "{target_langs[1]}": "translation for {target_langs[1]}" }}
-Ensure the output is nothing but the JSON object. Do not include explanations or introductory text."""
-        
-        # 全局設定應用
-        if self.settings.get('translation_tone'):
-            system_prompt += f"\n\nTone: {self.settings['translation_tone']}"
-        
-        if self.settings.get('special_instructions'):
-            system_prompt += f"\n\nAdditional instructions: {self.settings['special_instructions']}"
-
-        full_prompt = f"{system_prompt}\n\nText to translate:\n{text}"
-        api_endpoint = f"{base_url.rstrip('/')}/api/generate" # Use /api/generate for non-streaming
-
+        full_prompt = f"{self._build_system_prompt(source_lang, target_langs)}\n\nText to translate:\n{text}"
+        api_endpoint = f"{base_url.rstrip('/')}/api/generate"
         logger.debug(f"Sending request to Ollama: Endpoint={api_endpoint}, Model={model}")
 
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_seconds)) as session:
                 async with session.post(
                     api_endpoint,
-                    json={"model": model, "prompt": full_prompt, "stream": False, "format": "json"}, # Request JSON format directly if model supports it
+                    json={"model": model, "prompt": full_prompt, "stream": False, "format": "json"},
                 ) as response:
-                    response_text = await response.text() # Get text first for logging
+                    response_text = await response.text()
                     if response.status != 200:
-                        logger.error(f"Ollama API error: Status {response.status}, Response: {response_text}")
+                        logger.error(f"Ollama API error: Status {response.status}, Response: {response_text[:500]}")
                         return None
-
-                    # Attempt to parse the JSON response
-                    try:
-                        result = json.loads(response_text)
-                        # Ollama's non-streaming JSON response is typically in result['response'] as a stringified JSON
-                        response_content_str = result.get('response')
-                        if not response_content_str:
-                             logger.error("Ollama response key 'response' is missing or empty.")
-                             logger.debug(f"Full Ollama JSON result: {result}")
-                             return None
-
-                        # Parse the inner JSON string
-                        translations = json.loads(response_content_str)
-                        if not isinstance(translations, dict):
-                            logger.error(f"Parsed inner content from Ollama is not a dict: {translations}")
-                            return None
-
-                        # Validate and filter response (similar to _translate_with_service)
-                        final_translations = {}
-                        missing_langs = []
-                        for lang in target_langs:
-                            if lang in translations and isinstance(translations[lang], str):
-                                final_translations[lang] = translations[lang]
-                            else:
-                                missing_langs.append(lang)
-                                final_translations[lang] = f"[{lang.upper()} translation missing or invalid]"
-
-                        if missing_langs:
-                            logger.warning(f"Ollama response missing or invalid translations for: {missing_langs}")
-
-                        return final_translations
-
-                    except json.JSONDecodeError as e:
-                        logger.error(f"Failed to parse JSON from Ollama response: {e}")
-                        # Try regex as a fallback if direct JSON parsing fails (e.g., model didn't respect format="json")
-                        logger.info("Attempting regex fallback for Ollama JSON extraction...")
-                        json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
-                        if json_match:
-                            json_str = json_match.group(0)
-                            try:
-                                translations = json.loads(json_str)
-                                if isinstance(translations, dict):
-                                     # Validate and filter again
-                                    final_translations = {}
-                                    missing_langs = []
-                                    for lang in target_langs:
-                                        if lang in translations and isinstance(translations[lang], str):
-                                            final_translations[lang] = translations[lang]
-                                        else:
-                                            missing_langs.append(lang)
-                                            final_translations[lang] = f"[{lang.upper()} translation missing or invalid]"
-                                    if missing_langs: logger.warning(f"Ollama (regex fallback) missing/invalid translations for: {missing_langs}")
-                                    logger.info("Ollama regex fallback JSON extraction successful.")
-                                    return final_translations
-                                else:
-                                     logger.error("Ollama regex fallback extracted content is not a dict.")
-                            except json.JSONDecodeError as e_regex:
-                                logger.error(f"Failed to parse JSON even from regex fallback: {e_regex}")
-                                logger.debug(f"Ollama raw response (regex failed): {response_text}")
-                                return None
-                        else:
-                            logger.error("Could not find any JSON object in Ollama response via regex.")
-                            logger.debug(f"Ollama raw response (regex failed): {response_text}")
-                            return None
-                    except Exception as e_inner:
-                         logger.error(f"Error processing Ollama response content: {e_inner}")
-                         logger.debug(f"Ollama raw response: {response_text}")
-                         return None
-
+            try:
+                inner = json.loads(response_text).get('response')
+            except (json.JSONDecodeError, AttributeError):
+                inner = response_text
+            return self._parse_translation_json(inner, target_langs, f"Ollama ({model})")
         except aiohttp.ClientConnectorError as e:
             logger.error(f"Ollama connection error: Could not connect to {api_endpoint}. Is Ollama running? Error: {e}")
-            return None
         except asyncio.TimeoutError:
-             logger.error(f"Ollama request timed out after {timeout_seconds} seconds.")
-             return None
+            logger.error(f"Ollama request timed out after {timeout_seconds} seconds.")
         except aiohttp.ClientError as e:
             logger.error(f"Ollama client error: {e}")
-            return None
         except Exception as e:
             logger.error(f"Unexpected error during Ollama translation: {e}", exc_info=True)
-            return None
+        return None
 
 
 # --- Main Entry Point ---
@@ -1486,8 +1155,8 @@ if __name__ == "__main__":
         logger.critical(f"Error: Configuration file {CONFIG_FILE} not found. Please create it first.")
         try: TranslationBot(intents=discord.Intents.default(), config_path=CONFIG_FILE).create_example_config()
         except Exception as e_create: logger.error(f"Failed to create example config: {e_create}")
-        exit(1)
-    except yaml.YAMLError as e: logger.critical(f"Error: Failed to parse configuration file {CONFIG_FILE}: {e}"); exit(1)
+        sys.exit(1)
+    except yaml.YAMLError as e: logger.critical(f"Error: Failed to parse configuration file {CONFIG_FILE}: {e}"); sys.exit(1)
 
     # Validate config (Updated for new structure)
     api_keys = temp_config.get('api_keys', {})
@@ -1515,7 +1184,8 @@ if __name__ == "__main__":
          config_valid = False
     else:
         primary_config = translation_services_config.get('primary')
-        if not isinstance(primary_config, dict) or not primary_config.get('api_key') or primary_config['api_key'] == 'YOUR_OPENROUTER_API_KEY': # Example check for primary
+        needs_key = isinstance(primary_config, dict) and primary_config.get('provider') != 'ollama'
+        if not isinstance(primary_config, dict) or (needs_key and (not primary_config.get('api_key') or primary_config['api_key'] == 'YOUR_OPENROUTER_API_KEY')):
              logger.critical("Error: Primary translation service ('primary') is not configured correctly (missing or default api_key).")
              # We don't strictly make this False yet, as fallback might be intended, but it's a critical warning.
              # config_valid = False # Uncomment if primary MUST be valid
@@ -1524,7 +1194,7 @@ if __name__ == "__main__":
 
     if not config_valid:
         logger.critical("Configuration validation failed. Please check config.yaml and restart.")
-        exit(1)
+        sys.exit(1)
 
     # Set up Intents
     intents = discord.Intents.default()
