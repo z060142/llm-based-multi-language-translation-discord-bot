@@ -22,7 +22,7 @@ A Discord bot that automatically translates messages between different language 
 - **Reply Threading**: Replies are mirrored as native replies to the matching message in every channel
 - **Multiple Channels per Language**: Every channel configured for a language receives the message; channels sharing the source language receive the original text
 - **Retries**: `max_retries` / `retry_delay` are applied to each translation service before falling back
-- **Attachment Handling**: Displays inline images and attachment links
+- **Attachment Handling**: Displays inline images and attachment links; forwarded messages are relayed; link-only messages (GIF picker, Tenor, YouTube...) skip the LLM and keep their previews; direct image links are shown as images
 - **Graphical User Interface**: Easy configuration through a visual interface
 - **Configuration Management**: YAML-based configuration with UI editor
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+import unicodedata
 
 EMBED_DESCRIPTION_LIMIT = 4096
 ELLIPSIS = "…"
@@ -45,3 +47,20 @@ def fit_embed_description(text: str | None) -> str | None:
     if not text or not text.strip():
         return None
     return truncate(text, EMBED_DESCRIPTION_LIMIT)
+
+
+# Tokens that never need translating: URLs, Discord mentions / channels / roles, custom emoji, timestamps.
+URL_RE = re.compile(r"https?://[^\s<>|]+", re.IGNORECASE)
+_DISCORD_TOKEN_RE = re.compile(r"<(?:@[!&]?\d+|#\d+|a?:\w+:\d+|t:\d+(?::[a-zA-Z])?|/[\w -]+:\d+)>")
+
+
+def needs_translation(text: str | None) -> bool:
+    """False when the text has no words to translate (only links, mentions, emoji, numbers, punctuation)."""
+    if not text:
+        return False
+    stripped = _DISCORD_TOKEN_RE.sub(" ", URL_RE.sub(" ", text))
+    return any(unicodedata.category(char).startswith("L") for char in stripped)
+
+
+def find_urls(text: str | None) -> list[str]:
+    return [url.rstrip(".,;:!?)]}'\"") for url in URL_RE.findall(text or "")]

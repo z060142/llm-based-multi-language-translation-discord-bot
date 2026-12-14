@@ -25,11 +25,11 @@ class FakeChannel(discord.abc.Messageable):
     def is_nsfw(self):
         return self._nsfw
 
-    async def send(self, *, embed=None, reference=None, mention_author=None, **_):
-        msg = NS(id=next(_ids), embeds=[embed], reference=reference, channel=self)
+    async def send(self, *, content=None, embed=None, reference=None, mention_author=None, **_):
+        msg = NS(id=next(_ids), content=content, embeds=[embed], reference=reference, channel=self)
 
-        async def edit(*, embed):
-            msg.embeds = [embed]
+        async def edit(*, content=None, embed):
+            msg.content, msg.embeds = content, [embed]
         msg.edit = edit
         self.messages[msg.id] = msg
         return msg
@@ -61,7 +61,8 @@ class Translator(Provider):
         return out
 
 
-def make_message(channel, content="hello", *, msg_type=discord.MessageType.default, reference=None, author_id=1, attachments=()):
+def make_message(channel, content="hello", *, msg_type=discord.MessageType.default, reference=None, author_id=1,
+                 attachments=(), snapshots=()):
     reactions = []
 
     async def add_reaction(emoji):
@@ -71,8 +72,12 @@ def make_message(channel, content="hello", *, msg_type=discord.MessageType.defau
         id=next(_ids), channel=channel, content=content, type=msg_type, reference=reference,
         attachments=list(attachments), guild=NS(id=1), jump_url=f"https://discord.com/channels/1/{channel.id}/x",
         author=NS(id=author_id, bot=False, display_name="Alice", display_avatar=NS(url="https://cdn/a.png")),
-        add_reaction=add_reaction, reactions=reactions,
+        add_reaction=add_reaction, reactions=reactions, message_snapshots=list(snapshots),
     )
+
+
+def image(name, spoiler=False):
+    return NS(filename=name, content_type="image/png", proxy_url=f"https://cdn/{name}", is_spoiler=lambda: spoiler)
 
 
 @pytest.fixture
@@ -173,10 +178,7 @@ async def test_rate_limit(env):
 
 
 async def test_spoiler_image_not_inlined_and_nsfw_respected(env):
-    def attachment(name, spoiler=False):
-        return NS(filename=name, content_type="image/png", proxy_url=f"https://cdn/{name}", is_spoiler=lambda: spoiler)
-
-    msg = make_message(env.channels[1], "", attachments=[attachment("SPOILER_a.png", spoiler=True)])
+    msg = make_message(env.channels[1], "", attachments=[image("SPOILER_a.png", spoiler=True)])
     await env.bot.on_message(msg)
     embed = next(iter(env.channels[2].messages.values())).embeds[0]
     assert embed.image.url is None and "+1 attachment" in embed.fields[0].value
@@ -185,3 +187,33 @@ async def test_spoiler_image_not_inlined_and_nsfw_respected(env):
 def test_rate_limiter_disabled_and_keyed_locks():
     assert all(RateLimiter(0).allow(1) for _ in range(100))
     assert len(KeyedLocks()) == 0
+
+
+async def test_image_only_message_is_relayed_without_llm(env):
+    await env.bot.on_message(make_message(env.channels[1], "", attachments=[image("cat.png")]))
+    copy = next(iter(env.channels[2].messages.values()))
+    assert copy.embeds[0].image.url == "https://cdn/cat.png" and copy.embeds[0].description is None
+    assert env.provider.calls == 0
+
+
+async def test_forwarded_image_is_relayed(env):
+    snapshot = NS(content="look at this", attachments=[image("fwd.png")])
+    await env.bot.on_message(make_message(env.channels[1], "", snapshots=[snapshot]))
+    embed = next(iter(env.channels[2].messages.values())).embeds[0]
+    assert embed.image.url == "https://cdn/fwd.png"
+    assert embed.description == "[ja] look at this"
+    assert "Forwarded" in embed.fields[0].value
+
+
+async def test_gif_link_skips_llm_and_unfurls(env):
+    gif = "https://tenor.com/view/cat-dance-gif-12345"
+    await env.bot.on_message(make_message(env.channels[1], gif))
+    copy = next(iter(env.channels[2].messages.values()))
+    assert copy.content == gif
+    assert env.provider.calls == 0
+
+
+async def test_direct_image_link_is_shown_as_embed_image(env):
+    await env.bot.on_message(make_message(env.channels[1], "nice https://example.com/pic.JPG?x=1"))
+    embed = next(iter(env.channels[2].messages.values())).embeds[0]
+    assert embed.image.url == "https://example.com/pic.JPG?x=1"

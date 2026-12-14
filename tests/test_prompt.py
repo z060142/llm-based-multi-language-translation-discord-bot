@@ -29,3 +29,20 @@ def test_style_and_schema():
     assert "Tone: formal" in system and "Use 'Guild'" in system
     schema = response_schema(["en", "zh-TW"])
     assert schema["required"] == ["en", "zh-TW"] and schema["additionalProperties"] is False
+
+
+def test_needs_translation():
+    from translator_bot.text import needs_translation
+    assert needs_translation("hello <@123>")
+    assert needs_translation("你好")
+    for text in ("https://tenor.com/view/x-123", "<@123> <:pepe:456> 👍", "12:30 !!", "", None):
+        assert not needs_translation(text), text
+
+
+def test_unfurl_and_direct_image():
+    from translator_bot.formatting import direct_image_url, unfurl_content
+    assert unfurl_content("https://tenor.com/a https://giphy.com/b") == "https://tenor.com/a\nhttps://giphy.com/b"
+    assert unfurl_content("hello https://tenor.com/a") is None        # has text: shown in the embed instead
+    assert unfurl_content("||https://tenor.com/a||") is None           # spoilered
+    assert direct_image_url("see https://x.com/a.png.") == "https://x.com/a.png"
+    assert direct_image_url("||https://x.com/a.png||") is None

@@ -13,11 +13,11 @@ import discord
 from discord import app_commands
 
 from .config import AppConfig, ChannelMap, ConfigError, load_config
-from .formatting import build_embed, original_author_from_embed
+from .formatting import build_embed, original_author_from_embed, unfurl_content
 from .llm import TranslationEngine, TranslationResult
 from .llm.prompt import AUTO_DETECT
 from .store import Mapping, MessageStore
-from .text import content_hash, fit_embed_description
+from .text import content_hash, fit_embed_description, needs_translation
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,23 @@ class RateLimiter:
         if len(self._buckets) > 10_000:  # bound memory
             self._buckets.pop(next(iter(self._buckets)))
         return True
+
+
+@dataclass(frozen=True)
+class MessagePayload:
+    """What to relay: the message's own content, or the forwarded message's content."""
+
+    content: str
+    attachments: list
+    forwarded: bool = False
+
+
+def message_payload(message: discord.Message) -> MessagePayload:
+    snapshots = getattr(message, "message_snapshots", None) or []
+    if snapshots and not message.content and not message.attachments:
+        snapshot = snapshots[0]
+        return MessagePayload(snapshot.content or "", list(snapshot.attachments or []), forwarded=True)
+    return MessagePayload(message.content or "", list(message.attachments))
 
 
 @dataclass(frozen=True)
@@ -169,41 +186,46 @@ class TranslationBot(discord.Client):
             return
         if not self.channels.is_readable(message.channel.id):
             return
-        if not message.content and not message.attachments:
+        payload = message_payload(message)
+        if not payload.content and not payload.attachments:
             return
         if not self.rate_limiter.allow(message.author.id):
             logger.info("Rate limit hit by user %s", message.author.id)
             await self._react(message, RATE_LIMITED_REACTION)
             return
         async with self._locks(message.id):
-            await self._relay_new(message)
+            await self._relay_new(message, payload)
 
-    async def _relay_new(self, message: discord.Message) -> None:
+    async def _relay_new(self, message: discord.Message, payload: MessagePayload) -> None:
         source_lang = self.channels.language_of[message.channel.id]
         targets = self.channels.targets_for(message.channel.id)
         if not targets:
             return
         translate_langs = [lang for lang in targets if lang != source_lang]
 
+        content = payload.content
         result = TranslationResult()
-        if message.content.strip() and translate_langs and self.engine:
+        if not needs_translation(content):
+            # Links / emoji / mentions only: nothing for the LLM to do, relay as-is.
+            result = TranslationResult({lang: content for lang in translate_langs} if content.strip() else {})
+        elif translate_langs and self.engine:
             logger.info("Translating message %s (%s -> %s)", message.id, source_lang, translate_langs)
-            result = await self.engine.translate(message.content, source_lang, translate_langs)
+            result = await self.engine.translate(content, source_lang, translate_langs)
             if result.failed:
                 await self._react(message, FAILED_REACTION)
 
         texts: dict[str, str] = {}
         for lang in targets:
             if lang == source_lang:
-                texts[lang] = message.content
+                texts[lang] = content
             elif lang in result.translations:
                 texts[lang] = result.translations[lang]
-            elif message.attachments:
+            elif payload.attachments:
                 texts[lang] = ""
 
         reply = await self._reply_context(message)
         sends = [
-            self._send_copy(message, channel_id, lang, texts[lang], source_lang, reply)
+            self._send_copy(message, payload, channel_id, lang, texts[lang], source_lang, reply)
             for lang, channel_ids in targets.items() if lang in texts
             for channel_id in channel_ids
         ]
@@ -212,7 +234,7 @@ class TranslationBot(discord.Client):
                                 message.content if result.complete else None)
         logger.info("Relayed message %s to %d channel(s).", message.id, len(mappings))
 
-    async def _send_copy(self, message: discord.Message, channel_id: int, lang: str, text: str,
+    async def _send_copy(self, message: discord.Message, payload: MessagePayload, channel_id: int, lang: str, text: str,
                          source_lang: str, reply: ReplyContext | None) -> Mapping | None:
         channel = self.get_channel(channel_id)
         if not isinstance(channel, discord.abc.Messageable):
@@ -220,6 +242,7 @@ class TranslationBot(discord.Client):
             return None
         source_nsfw = getattr(message.channel, "is_nsfw", lambda: False)()
         target_nsfw = getattr(channel, "is_nsfw", lambda: False)()
+        show_media = target_nsfw or not source_nsfw
 
         reference, reply_link = None, None
         if reply:
@@ -236,12 +259,14 @@ class TranslationBot(discord.Client):
             source_channel_name=getattr(message.channel, "name", "?"),
             source_lang=source_lang,
             jump_url=message.jump_url,
-            attachments=message.attachments,
+            attachments=payload.attachments,
             reply_link=reply_link,
-            show_media=target_nsfw or not source_nsfw,
+            show_media=show_media,
+            forwarded=payload.forwarded,
         )
         try:
-            sent = await channel.send(embed=embed, reference=reference, mention_author=False)
+            sent = await channel.send(content=unfurl_content(text) if show_media else None,
+                                      embed=embed, reference=reference, mention_author=False)
         except discord.Forbidden:
             logger.error("Missing permission to send in channel %s.", channel_id)
             return None
@@ -292,8 +317,8 @@ class TranslationBot(discord.Client):
         texts = {source_lang: content}
         complete = True
         if langs:
-            if not content.strip():
-                texts.update({lang: "" for lang in langs})
+            if not needs_translation(content):
+                texts.update({lang: content for lang in langs})
             elif self.engine:
                 result = await self.engine.translate(content, source_lang, langs)
                 texts.update(result.translations)
@@ -315,7 +340,8 @@ class TranslationBot(discord.Client):
                 return
             embed = copy.embeds[0].copy()
             embed.description = fit_embed_description(text)
-            await copy.edit(embed=embed)
+            # Only copies that were relayed as link previews carry content; keep those links in sync.
+            await copy.edit(content=unfurl_content(text) if copy.content else None, embed=embed)
         except discord.NotFound:
             await self.store.remove_mapping(original_id, mapping.channel_id)
         except discord.HTTPException as exc:
